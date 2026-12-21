@@ -56,6 +56,34 @@ class GCCause : public AllStatic {
     _no_cause_specified,
     _allocation_failure,
 
+    /*
+     * JNI 触发的强制 GC（GC 深度功能定制）。
+     *
+     * 为什么需要这三个专用 cause，而不是复用 _java_lang_system_gc：
+     *  1) _java_lang_system_gc 在 JVM_GC 中会被 -XX:+DisableExplicitGC
+     *     拦截，且当设置了 -XX:+ExplicitGCInvokesConcurrent 时会被改路由
+     *     为并发周期（GenCollectedHeap::should_do_concurrent_full_gc）。
+     *     若复用它，请求的 STW 压缩会被静默变成并发清扫，语义不可控。
+     *     JNI 运维接口必须具有精确的、按次调用的语义。
+     *  2) 每个 cause 驱动收集器内部的不同代码路径：
+     *     - _jni_force_full_gc                 -> 普通 STW Full GC
+     *     - _jni_force_full_gc_clear_soft_refs -> STW Full GC 且清除全部
+     *       软引用（GenCollectedHeap::must_clear_all_soft_refs、
+     *       VM_G1CollectFull、VM_ParallelGCSystemGC 都依据此 cause 判断）
+     *     - _jni_force_concurrent_gc           -> 并发回收周期
+     *       （GenCollectedHeap 与 G1CollectedHeap 的
+     *       should_do_concurrent_full_gc 依据它路由）
+     *  3) 独立的 cause 名称会显示在 GC 日志中（-XX:+PrintGCCause），
+     *     运维可以精确审计是哪一次调用触发了哪一次回收。
+     *
+     * 刻意不把它们加入 is_user_requested_gc()：该谓词会让 CMS 在每次
+     * “用户请求”的 Full GC 中都执行压缩，这会破坏按次调用的压缩控制
+     * （压缩应当只在 JVM_ForceCompaction 请求时才发生）。
+     */
+    _jni_force_full_gc,
+    _jni_force_full_gc_clear_soft_refs,
+    _jni_force_concurrent_gc,
+
     /* implementation specific */
 
     _tenured_generation_full,

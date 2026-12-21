@@ -2335,6 +2335,13 @@ bool G1CollectedHeap::should_do_concurrent_full_gc(GCCause::Cause cause) {
     case GCCause::_g1_humongous_allocation: return true;
     case GCCause::_update_allocation_context_stats_inc: return true;
     case GCCause::_wb_conc_mark:            return true;
+    // 为什么新增此 case：G1 的并发周期由 initial-mark 疏散停顿启动，
+    // 而 G1CollectedHeap::collect() 只在本谓词对该 cause 返回 true 时才
+    // 调度它。加入 _jni_force_concurrent_gc 即可让 JVM_ForceConcurrentGC
+    // 走上这条成熟路径（VM_G1IncCollectionPause，
+    // should_initiate_conc_mark=true），而不是 STW Full GC，
+    // 且无需触碰全局 ExplicitGCInvokesConcurrent flag。
+    case GCCause::_jni_force_concurrent_gc: return true;
     default:                                return false;
   }
 }
@@ -2540,7 +2547,14 @@ void G1CollectedHeap::collect(GCCause::Cause cause) {
         VMThread::execute(&op);
       } else {
         // Schedule a Full GC.
-        VM_G1CollectFull op(gc_count_before, full_gc_count_before, cause);
+        // 为什么新增 clear_all_soft_refs 参数：VM_G1CollectFull 此前硬编码
+        // do_full_collection(false)，意味着在 G1 上任何可请求的 GC cause
+        // 都无法清除软引用（不像 GenCollectedHeap::must_clear_all_soft_refs）。
+        // 在此按 cause 推导该标志，使 JVM_ForceClearSoftRefs（以及既有的
+        // last-ditch 路径）在 G1 上获得相同的语义。
+        VM_G1CollectFull op(gc_count_before, full_gc_count_before, cause,
+                            (cause == GCCause::_last_ditch_collection ||
+                             cause == GCCause::_jni_force_full_gc_clear_soft_refs));
         VMThread::execute(&op);
       }
     }

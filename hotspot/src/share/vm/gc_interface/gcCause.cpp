@@ -67,6 +67,20 @@ const char* GCCause::to_string(GCCause::Cause cause) {
     case _allocation_failure:
       return "Allocation Failure";
 
+    // 三个 JNI 触发的强制 GC cause。字符串必须保持清晰且可区分：
+    // 它们是运维通过 -XX:+PrintGCCause 看到的内容，也是审计维护操作
+    // （低峰压缩 / 下线前清软引用 / 日常并发规整）是否真正执行的主要
+    // 途径。任何在 gcCause.hpp 中新增的 cause 都必须在此添加
+    // to_string() 条目，否则 GC 日志会打印 "unknown GCCause"。
+    case _jni_force_full_gc:
+      return "JNI Force Full GC";
+
+    case _jni_force_full_gc_clear_soft_refs:
+      return "JNI Force Full GC (Clear Soft Refs)";
+
+    case _jni_force_concurrent_gc:
+      return "JNI Force Concurrent GC";
+
     case _tenured_generation_full:
       return "Tenured Generation Full";
 

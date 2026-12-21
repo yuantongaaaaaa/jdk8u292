@@ -77,6 +77,14 @@ void VM_ParallelGCSystemGC::doit() {
     // If (and only if) the scavenge fails, this will invoke a full gc.
     heap->invoke_scavenge();
   } else {
-    heap->do_full_collection(false);
+    // 为什么修改此处：Parallel 的 Full GC 路径（JDK8 默认收集器）此前
+    // 硬编码 do_full_collection(false)，任何可请求的 GC cause 都无法
+    // 清除软引用——Parallel 上的 System.gc() 始终走自适应软引用策略。
+    // 按 cause 推导该标志与 GenCollectedHeap::must_clear_all_soft_refs()
+    // 对齐，使 JVM_ForceClearSoftRefs 在 Serial、Parallel、CMS、G1 上
+    // 行为一致：cause 为 _jni_force_full_gc_clear_soft_refs（或
+    // _last_ditch_collection）时无视内存压力清除全部软引用。
+    heap->do_full_collection(_gc_cause == GCCause::_last_ditch_collection ||
+                             _gc_cause == GCCause::_jni_force_full_gc_clear_soft_refs);
   }
 }

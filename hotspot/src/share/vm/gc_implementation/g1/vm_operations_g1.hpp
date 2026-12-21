@@ -53,11 +53,20 @@ public:
 };
 
 class VM_G1CollectFull: public VM_GC_Operation {
+private:
+  // 为什么新增此字段：G1 的 Full GC 此前从不清除软引用（该 VM 操作
+  // 硬编码 false）。G1 没有 GenCollectedHeap::must_clear_all_soft_refs()
+  // 的等价物，因此必须把决策从 G1CollectedHeap::collect()（它知道 GC
+  // cause）通过本标志携带进 doit()。默认 false，保证所有既有及未来的
+  // 调用点在未显式指定时保持原有行为。
+  bool _clear_all_soft_refs;
 public:
   VM_G1CollectFull(uint gc_count_before,
                    uint full_gc_count_before,
-                   GCCause::Cause cause)
-    : VM_GC_Operation(gc_count_before, cause, full_gc_count_before, true) { }
+                   GCCause::Cause cause,
+                   bool clear_all_soft_refs = false)
+    : VM_GC_Operation(gc_count_before, cause, full_gc_count_before, true),
+      _clear_all_soft_refs(clear_all_soft_refs) { }
   virtual VMOp_Type type() const { return VMOp_G1CollectFull; }
   virtual void doit();
   virtual const char* name() const {

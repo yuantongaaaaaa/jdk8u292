@@ -214,7 +214,14 @@ void VM_CMS_Final_Remark::doit() {
 // GenCollectedHeap heap.
 void VM_GenCollectFullConcurrent::doit() {
   assert(Thread::current()->is_VM_thread(), "Should be VM thread");
-  assert(GCLockerInvokesConcurrent || ExplicitGCInvokesConcurrent, "Unexpected");
+  // 为什么放宽此断言：历史上本 VM 操作只能经由 GCLockerInvokesConcurrent
+  // 或 ExplicitGCInvokesConcurrent（均为全局 product flag）到达。
+  // JVM_ForceConcurrentGC 改用 GCCause::_jni_force_concurrent_gc 路由到
+  // 这里（见 GenCollectedHeap::should_do_concurrent_full_gc），刻意不翻转
+  // 那些全局 flag——按次调用的并发 GC 不应改变进程级 System.gc() 行为。
+  // 因此断言需要接纳这第三条由 cause 驱动的路径。
+  assert(GCLockerInvokesConcurrent || ExplicitGCInvokesConcurrent ||
+         _gc_cause == GCCause::_jni_force_concurrent_gc, "Unexpected");
 
   GenCollectedHeap* gch = GenCollectedHeap::heap();
   if (_gc_count_before == gch->total_collections()) {
@@ -292,9 +299,16 @@ void VM_GenCollectFullConcurrent::doit_epilogue() {
     // maybe we should change the condition to test _gc_cause ==
     // GCCause::_java_lang_system_gc, instead of
     // _gc_cause != GCCause::_gc_locker
-    assert(_gc_cause == GCCause::_java_lang_system_gc,
+    // 为什么放宽这些断言：下面的“等待并发周期完成”代码块此前只在
+    // System.gc() + ExplicitGCInvokesConcurrent 时可达。
+    // JVM_ForceConcurrentGC 刻意以 _jni_force_concurrent_gc 到达同一
+    // 代码块：其调用方同样必须阻塞到并发周期结束，使“调用返回”即
+    // “内存已回收”，与另外两个 JNI 接口的语义保持一致。
+    assert(_gc_cause == GCCause::_java_lang_system_gc ||
+           _gc_cause == GCCause::_jni_force_concurrent_gc,
            "the only way to get here if this was a System.gc()-induced GC");
-    assert(ExplicitGCInvokesConcurrent, "Error");
+    assert(ExplicitGCInvokesConcurrent ||
+           _gc_cause == GCCause::_jni_force_concurrent_gc, "Error");
     // Now, wait for witnessing concurrent gc cycle to complete,
     // but do so in native mode, because we want to lock the
     // FullGCEvent_lock, which may be needed by the VM thread

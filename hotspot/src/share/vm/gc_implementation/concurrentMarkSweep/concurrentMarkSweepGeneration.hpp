@@ -716,6 +716,26 @@ class CMSCollector: public CHeapObj<mtGC> {
   // number of full gc's since the last concurrent gc.
   uint   _full_gcs_since_conc_gc;
 
+  // 一次性请求：强制下一次前台（Full）回收执行压缩，即使
+  // UseCMSCompactAtFullCollection / CMSFullGCsBeforeCompaction
+  // 的配置本不会压缩。
+  //
+  // 为什么用收集器实例上的一次性标志，而不是临时改写全局 product flag
+  // CMSFullGCsBeforeCompaction（朴素做法）？
+  //   1) 全局 flag 会被 should_compact() 之类的决策读取，且可通过 jinfo
+  //      观测；两个并发的 JNI 调用各自“保存-修改-恢复”会互相竞争，
+  //      可能恢复出过期值，或把强制状态泄漏到无关的回收中。
+  //   2) 若 VM 操作被跳过（例如 GC_locker 活跃），全局 flag 没有
+  //      异常安全的恢复点；而本标志会一直保持置位，直到下一次前台
+  //      GC 消费它——这正是期望的“下一次 Full GC 压缩”语义。
+  //
+  // 线程安全模型：JVM_ForceCompaction（Java 线程）在投递回收 VM 操作
+  // 之前写入标志；标志由 decide_foreground_collection_type() 读取并复位，
+  // 该方法运行在 safepoint 内的 VM 线程上。VM 操作队列的交接提供了
+  // happens-before 边，因此无需加锁。volatile 保证 VM 线程侧读取
+  // 不会被重排序干扰。
+  static volatile bool _force_compaction_next_fg_gc;
+
   // occupancy used for bootstrapping stats
   double _bootstrap_occupancy;
 
@@ -910,6 +930,17 @@ class CMSCollector: public CHeapObj<mtGC> {
                bool   tlab);
   void collect_in_background(bool clear_all_soft_refs, GCCause::Cause cause);
   void collect_in_foreground(bool clear_all_soft_refs, GCCause::Cause cause);
+
+  // 请求下一次前台（Full）回收执行压缩（一次性）。
+  //
+  // 为什么做成 CMSCollector 的公开静态方法而不是实例访问器：JNI 入口
+  // （jvm.cpp 中的 JVM_ForceCompaction）拿不到 CMSCollector 实例句柄，
+  // 且 CMS 只会运行一个老年代，因此静态请求接口是 JNI 层与收集器之间
+  // 最简单安全的桥接方式。
+  //
+  // 与 decide_foreground_collection_type() 之间线程安全：请求会在
+  // 下一次前台 GC 的 safepoint 中被消费。
+  static void request_compaction() { _force_compaction_next_fg_gc = true; }
 
   // In support of ExplicitGCInvokesConcurrent
   static void request_full_gc(unsigned int full_gc_count, GCCause::Cause cause);

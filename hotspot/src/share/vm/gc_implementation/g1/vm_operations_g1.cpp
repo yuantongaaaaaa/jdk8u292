@@ -53,7 +53,11 @@ void VM_G1CollectForAllocation::doit() {
 void VM_G1CollectFull::doit() {
   G1CollectedHeap* g1h = G1CollectedHeap::heap();
   GCCauseSetter x(g1h, _gc_cause);
-  g1h->do_full_collection(false /* clear_all_soft_refs */);
+  // 透传 G1CollectedHeap::collect() 基于 GC cause 做出的清软引用决策：
+  // 当 cause 为 _jni_force_full_gc_clear_soft_refs（或
+  // _last_ditch_collection）时，Full GC 无视内存压力清除全部软引用，
+  // 这正是 JVM_ForceClearSoftRefs 对其调用方承诺的行为。
+  g1h->do_full_collection(_clear_all_soft_refs);
 }
 
 VM_G1IncCollectionPause::VM_G1IncCollectionPause(uint           gc_count_before,
@@ -166,12 +170,20 @@ void VM_G1IncCollectionPause::doit_epilogue() {
   VM_G1OperationWithAllocRequest::doit_epilogue();
 
   // If the pause was initiated by a System.gc() and
-  // +ExplicitGCInvokesConcurrent, we have to wait here for the cycle
+  // +ExplicitGCInvokesConcurrent, or by a JNI forced concurrent GC
+  // (JVM_ForceConcurrentGC), we have to wait here for the cycle
   // that just started (or maybe one that was already in progress) to
   // finish.
-  if (_gc_cause == GCCause::_java_lang_system_gc &&
+  // 为什么把 JNI cause 加进此条件：System.gc() + ExplicitGCInvokesConcurrent
+  // 会阻塞调用方直到并发周期完成。JVM_ForceConcurrentGC 必须表现一致，
+  // 其返回值才有意义（“内存已回收”）——否则日常规整的调用方无法判断
+  // 是否真正做了工作。下方断言相应放宽：JNI cause 无需设置全局 flag
+  // 即可合法到达此代码块。
+  if ((_gc_cause == GCCause::_java_lang_system_gc ||
+       _gc_cause == GCCause::_jni_force_concurrent_gc) &&
       _should_initiate_conc_mark) {
-    assert(ExplicitGCInvokesConcurrent,
+    assert(ExplicitGCInvokesConcurrent ||
+           _gc_cause == GCCause::_jni_force_concurrent_gc,
            "the only way to be here is if ExplicitGCInvokesConcurrent is set");
 
     G1CollectedHeap* g1h = G1CollectedHeap::heap();

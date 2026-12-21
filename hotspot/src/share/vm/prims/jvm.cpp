@@ -93,6 +93,11 @@
 
 #if INCLUDE_ALL_GCS
 #include "gc_implementation/g1/g1SATBCardTableModRefBS.hpp"
+// 为下方的 JVM_ForceCompaction 引入：它需要 CMSCollector::
+// request_compaction() 来置位一次性压缩标志。用 INCLUDE_ALL_GCS 守护，
+// 因为 CMS 源码不会编译进 client（CORE）构建，使用此头文件的代码
+// 也同样被守护。
+#include "gc_implementation/concurrentMarkSweep/concurrentMarkSweepGeneration.hpp"
 #endif // INCLUDE_ALL_GCS
 
 #include <errno.h>
@@ -469,6 +474,81 @@ JVM_ENTRY_NO_ENV(void, JVM_GC(void))
   if (!DisableExplicitGC) {
     Universe::heap()->collect(GCCause::_java_lang_system_gc);
   }
+JVM_END
+
+
+// GC 深度功能定制接口。
+//
+// 为什么这些接口刻意绕过 -XX:+DisableExplicitGC：它们是显式的、由
+// 运维受控的维护操作（低峰压缩、下线前清软引用、日常并发规整），
+// 而不是业务代码随意调用 System.gc()。DisableExplicitGC 过滤只存在于
+// 上方的 JVM_GC 中，因此这些入口——与 JVMTI ForceGarbageCollection
+// 一样——可以直接到达收集器。
+//
+// 三者都使用 JVM_ENTRY_NO_ENV 和标准的
+// Universe::heap()->collect(cause) 入口：该入口投递常规 VM 操作
+// （safepoint + VM 线程），这是从 Java 线程触发回收的唯一安全方式。
+// 行为由专用 GCCause 选择，而不是摆弄全局 product flag。
+
+
+// 场景1：强制压缩。STW Full GC；在 CMS 上无视
+// UseCMSCompactAtFullCollection / CMSFullGCsBeforeCompaction 强制本次
+// 压缩。Serial/Parallel/G1 的 Full GC 天然就是压缩型，无需额外处理。
+//
+// 为什么 request_compaction() 必须在 collect() 之前调用：一次性标志在
+// 紧接着的下一次前台回收的 safepoint 内被消费
+// （CMSCollector::decide_foreground_collection_type）。先置位再投递回收，
+// 才能保证这一次 Full GC——且仅这一次——执行压缩。
+JVM_ENTRY_NO_ENV(jboolean, JVM_ForceCompaction(void))
+  JVMWrapper("JVM_ForceCompaction");
+#if INCLUDE_ALL_GCS
+  if (UseConcMarkSweepGC) {
+    // 一次性请求，在 CMSCollector::decide_foreground_collection_type()
+    // 的 safepoint 中被消费。从 Java 线程调用是安全的：标志在执行下方
+    // Full GC 的 VM 操作内部被读取/复位，VM 操作队列提供
+    // happens-before 边。
+    CMSCollector::request_compaction();
+  }
+#endif // INCLUDE_ALL_GCS
+  Universe::heap()->collect(GCCause::_jni_force_full_gc);
+  return JNI_TRUE;
+JVM_END
+
+
+// 场景2：强制清软引用。STW Full GC，其 cause 让
+// {GenCollectedHeap、G1CollectedHeap、ParallelScavengeHeap} 无视自适应的
+// “内存充足”策略，清除全部软引用。
+//
+// 为什么用 cause 承载行为，而不是用标志或新增 VM 操作：各收集器已经把
+// 显式 Full GC 汇聚到 cause 检查上（GenCollectedHeap::must_clear_all_soft_refs、
+// VM_G1CollectFull、VM_ParallelGCSystemGC——均已为本 cause 扩展），
+// 因此 JNI 层完全不需要任何收集器专属代码。
+JVM_ENTRY_NO_ENV(jboolean, JVM_ForceClearSoftRefs(void))
+  JVMWrapper("JVM_ForceClearSoftRefs");
+  Universe::heap()->collect(GCCause::_jni_force_full_gc_clear_soft_refs);
+  return JNI_TRUE;
+JVM_END
+
+
+// 场景3：并发 GC。触发并发回收周期（CMS 并发 mark-sweep 或 G1 并发
+// 标记），而不是 STW Full GC。由专用 cause 经
+// {GenCollectedHeap,G1CollectedHeap}::should_do_concurrent_full_gc()
+// 路由；调用方阻塞到并发周期完成。无并发模式的收集器
+// （Serial/Parallel）返回 JNI_FALSE。
+//
+// 为什么这里显式做收集器检查：Universe::heap()->collect() 在
+// Serial/Parallel 上会老老实实执行 STW Full GC——那正是本接口承诺
+// 要避免的长停顿。返回 JNI_FALSE 让调用方自行决定（例如回退到
+// JVM_ForceCompaction 或跳过本轮规整），而不是静默改变语义。
+JVM_ENTRY_NO_ENV(jboolean, JVM_ForceConcurrentGC(void))
+  JVMWrapper("JVM_ForceConcurrentGC");
+#if INCLUDE_ALL_GCS
+  if (UseConcMarkSweepGC || UseG1GC) {
+    Universe::heap()->collect(GCCause::_jni_force_concurrent_gc);
+    return JNI_TRUE;
+  }
+#endif // INCLUDE_ALL_GCS
+  return JNI_FALSE;
 JVM_END
 
 

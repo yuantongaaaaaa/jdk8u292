@@ -94,6 +94,16 @@ SUNWprivate_1.1 {
                 JVM_FindLoadedClass;
                 JVM_FindPrimitiveClass;
                 JVM_FindSignal;
+                # GC 深度功能定制（jvm.cpp 中的 JVM_ForceCompaction /
+                # JVM_ForceClearSoftRefs / JVM_ForceConcurrentGC）。
+                # 为什么必须列在这里：libjvm.so 以 -fvisibility=hidden 加
+                # 本显式导出表链接，未列出的 JVM_* 函数不会被导出。
+                # Java 侧绑定用 dlsym(RTLD_DEFAULT, ...) 解析这些符号——
+                # 缺少这些条目时 JNI 调用会在运行时失败，且构建期
+                # 不会有任何报错。
+                JVM_ForceCompaction;
+                JVM_ForceClearSoftRefs;
+                JVM_ForceConcurrentGC;
                 JVM_FreeMemory;
                 JVM_GC;
                 JVM_GetAllThreads;

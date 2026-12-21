@@ -549,6 +549,11 @@ CMSCollector::CollectorState CMSCollector::_collectorState =
                              CMSCollector::Idling;
 bool CMSCollector::_foregroundGCIsActive = false;
 bool CMSCollector::_foregroundGCShouldWait = false;
+// 由 JVM_ForceCompaction() 设置、由 decide_foreground_collection_type()
+// 消费的一次性“强制压缩”请求——关于为什么用本标志而不是改写
+// CMSFullGCsBeforeCompaction，见 concurrentMarkSweepGeneration.hpp
+// 中的声明处注释。
+volatile bool CMSCollector::_force_compaction_next_fg_gc = false;
 
 CMSCollector::CMSCollector(ConcurrentMarkSweepGeneration* cmsGen,
                            CardTableRS*                   ct,
@@ -1985,11 +1990,32 @@ void CMSCollector::decide_foreground_collection_type(
            "Should have been noticed, reacted to and cleared");
     _cmsGen->set_incremental_collection_failed();
   }
+  // 为什么修改此处：decide_foreground_collection_type() 是 CMS 唯一一处
+  // 在压缩型前台 GC（do_compaction_work -> GenMarkSweep）与非压缩型
+  // （do_mark_sweep_work）之间做选择的地方，且运行在 safepoint 内的
+  // VM 线程上。在此消费一次性标志保证了两件事：
+  //   1) 恰好下一次前台回收执行 JVM_ForceCompaction 请求的压缩，
+  //      即使站点全局关闭了压缩（-XX:-UseCMSCompactAtFullCollection）
+  //      或调高了阈值（-XX:CMSFullGCsBeforeCompaction=N）；
+  //   2) 即使本次回收后续被跳过，标志也已被复位，强制状态绝不会
+  //      泄漏到无关的回收中。
+  // 先读入局部变量，避免并发的 JVM_ForceCompaction() 调用在下面的
+  // 决策与日志打印之间修改标志值。
+  const bool force_compaction = _force_compaction_next_fg_gc;
+  _force_compaction_next_fg_gc = false;
   *should_compact =
-    UseCMSCompactAtFullCollection &&
-    ((_full_gcs_since_conc_gc >= CMSFullGCsBeforeCompaction) ||
-     GCCause::is_user_requested_gc(gch->gc_cause()) ||
-     gch->incremental_collection_will_fail(true /* consult_young */));
+    force_compaction ||
+    (UseCMSCompactAtFullCollection &&
+     ((_full_gcs_since_conc_gc >= CMSFullGCsBeforeCompaction) ||
+      GCCause::is_user_requested_gc(gch->gc_cause()) ||
+      gch->incremental_collection_will_fail(true /* consult_young */)));
+  if (force_compaction && PrintGCDetails) {
+    // 在 GC 日志中留下可审计的痕迹：本次压缩由 JNI 接口强制触发，
+    // 而非收集器自身策略决定。
+    gclog_or_tty->print_cr("[JNI Force Compaction] Compaction requested "
+                           "via JVM_ForceCompaction; this full collection "
+                           "will compact regardless of CMS compaction flags.");
+  }
   *should_start_over = false;
   if (clear_all_soft_refs && !*should_compact) {
     // We are about to do a last ditch collection attempt

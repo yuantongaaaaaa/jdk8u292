@@ -167,6 +167,50 @@ JVM_Halt(jint code);
 JNIEXPORT void JNICALL
 JVM_GC(void);
 
+/*
+ * GC 深度功能定制接口（JNI）。
+ *
+ * 既然 System.gc() 已经能触发 GC，为什么还需要这些接口：
+ *   1) 生产 JVM 几乎都开启 -XX:+DisableExplicitGC，System.gc() 在
+ *      JVM_GC 内部就被拦截，根本到不了回收环节。这些接口刻意绕过
+ *      该开关：它们是显式的、由运维受控的维护操作（低峰压缩、
+ *      下线前清软引用、日常并发规整），而不是业务代码随意调用
+ *      System.gc()。
+ *   2) System.gc() 无法按次选择回收模式。是否压缩
+ *      （CMSFullGCsBeforeCompaction）、是否清软引用（自适应策略）、
+ *      是否并发执行（ExplicitGCInvokesConcurrent）都由进程级 product
+ *      flag 决定。这三个接口为每种模式提供了独立的、按次调用的入口。
+ *   3) 为什么拆成三个独立函数而不是一个 forceGC(mode)：每种模式的
+ *      语义特征不同——STW 压缩、清软引用、并发周期——且每个函数
+ *      独立的 jboolean 返回值让调用方能立刻知道当前收集器是否支持
+ *      该能力（例如 JVM_ForceConcurrentGC 在 Serial/Parallel 上
+ *      返回 JNI_FALSE）。
+ *
+ * JVM_ForceCompaction:
+ *   STW Full GC。在 CMS 上无视 UseCMSCompactAtFullCollection 和
+ *   CMSFullGCsBeforeCompaction，强制本次回收执行压缩（mark-sweep-compact）。
+ *   Serial/Parallel/G1 的 Full GC 天然就是压缩型。若已发起回收则返回
+ *   JNI_TRUE。
+ *
+ * JVM_ForceClearSoftRefs:
+ *   STW Full GC，清除全部软引用（默认软引用策略在内存充足时会保留
+ *   它们）。若已发起回收则返回 JNI_TRUE。
+ *
+ * JVM_ForceConcurrentGC:
+ *   触发并发回收周期（CMS 并发 mark-sweep 周期或 G1 并发标记周期），
+ *   等价于单次生效的 -XX:+ExplicitGCInvokesConcurrent。调用方阻塞到
+ *   周期完成，但业务线程除极短的 initial-mark/remark 停顿外不受影响。
+ *   在无并发模式的收集器（Serial/Parallel）上返回 JNI_FALSE。
+ */
+JNIEXPORT jboolean JNICALL
+JVM_ForceCompaction(void);
+
+JNIEXPORT jboolean JNICALL
+JVM_ForceClearSoftRefs(void);
+
+JNIEXPORT jboolean JNICALL
+JVM_ForceConcurrentGC(void);
+
 /* Returns the number of real-time milliseconds that have elapsed since the
  * least-recently-inspected heap object was last inspected by the garbage
  * collector.

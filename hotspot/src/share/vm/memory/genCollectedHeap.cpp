@@ -347,14 +347,29 @@ HeapWord* GenCollectedHeap::mem_allocate(size_t size,
                                                gc_overhead_limit_was_exceeded);
 }
 
+// 为什么修改此处：VM_GenCollectFull::doit() 调用 do_full_collection() 时
+// 以 must_clear_all_soft_refs() 作为 clear_all_soft_refs 参数，也就是说
+// 本谓词是唯一的开关，决定 STW Full GC 是否无视自适应的“内存充足”
+// 策略、清除全部软引用。将其扩展到 _jni_force_full_gc_clear_soft_refs，
+// 就能让 JVM_ForceClearSoftRefs 复用现有且经过充分验证的
+// last-ditch（最后一搏）机制，而不是发明一条新的回收路径。
 bool GenCollectedHeap::must_clear_all_soft_refs() {
-  return _gc_cause == GCCause::_last_ditch_collection;
+  return _gc_cause == GCCause::_last_ditch_collection ||
+         _gc_cause == GCCause::_jni_force_full_gc_clear_soft_refs;
 }
 
+// 为什么修改此处：本谓词是 GenCollectedHeap::collect() 顶部的路由开关。
+// 把 _jni_force_concurrent_gc 路由到 mostly-concurrent 路径
+// （collect_mostly_concurrent -> VM_GenCollectFullConcurrent ->
+// CMSCollector::request_full_gc），就为 JNI 接口提供了与“单次生效的
+// -XX:+ExplicitGCInvokesConcurrent”完全等价的行为：调用方获得一轮
+// CMS 并发周期，无需翻转全局 product flag、不会与其他线程竞争、
+// 也不影响其他 System.gc() 调用方。
 bool GenCollectedHeap::should_do_concurrent_full_gc(GCCause::Cause cause) {
   return UseConcMarkSweepGC &&
          ((cause == GCCause::_gc_locker && GCLockerInvokesConcurrent) ||
-          (cause == GCCause::_java_lang_system_gc && ExplicitGCInvokesConcurrent));
+          (cause == GCCause::_java_lang_system_gc && ExplicitGCInvokesConcurrent) ||
+          (cause == GCCause::_jni_force_concurrent_gc));
 }
 
 void GenCollectedHeap::do_collection(bool  full,
