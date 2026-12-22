@@ -92,6 +92,13 @@ public class ForceGCMain {
     }
 
     public static void main(String[] args) throws Exception {
+        System.out.println(System.getProperty("java.library.path"));//注意so文件路径要放到usr/lib中，否则找不到
+        //so文件操作
+        //1.sudo cp libforcegc_test.so /usr/lib/-拷贝到usr/lib
+        //2.sudo ldconfig-刷新缓存
+        //3.ldconfig -p | grep forcegc_test-验证你的库是否在库中了
+
+
         log("== JVM 信息 ==");
         log("java.version  = %s", System.getProperty("java.version"));
         log("vm.name       = %s", System.getProperty("java.vm.name"));

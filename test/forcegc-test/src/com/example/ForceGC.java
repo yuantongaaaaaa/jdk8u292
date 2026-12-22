@@ -18,7 +18,7 @@ package com.example;
 public final class ForceGC {
 
     static {
-        System.loadLibrary("forcegc_test");
+        System.loadLibrary("forcegc_test");//so文件需要在/usr/lib/中
     }
 
     private ForceGC() {
