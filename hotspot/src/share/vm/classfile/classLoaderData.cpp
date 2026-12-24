@@ -767,6 +767,31 @@ bool ClassLoaderDataGraph::do_unloading(BoolObjectClosure* is_alive_closure, boo
     }
     seen_dead_loader = true;
     ClassLoaderData* dead = data;
+    // 【类卸载全程监控钩子】
+    // 为什么在这里加打印：这是整个 JVM 中唯一能同时看到
+    // "哪个 ClassLoader 被判定死亡 + 什么时刻 + 加载了多少类" 的位置，
+    // 是 OSGi 热部署"全程监控"的核心事件点——OSGi 层无法感知这里
+    // 发生的物理卸载。默认关闭（TraceClassLoaderUnloadingDiag=false），
+    // 对现有 GC 流程零影响；开启后每次带类卸载的 GC 都输出死亡名单。
+    if (TraceClassLoaderUnloadingDiag) {
+      // 统计该 CLD 加载的类数（为什么先统计：unload() 会释放元数据，
+      // 必须在释放前计数）
+      int klass_count = 0;
+      {
+        class CountKlassClosure : public KlassClosure {
+         public:
+          int _n;
+          CountKlassClosure() : _n(0) {}
+          void do_klass(Klass* k) { _n++; }
+        } cc;
+        dead->classes_do(&cc);
+        klass_count = cc._n;
+      }
+      tty->print_cr("[CLD-DIAG] do_unloading: loader " PTR_FORMAT
+                    " (\"%s\") is DEAD, unloading %d classes",
+                    p2i(dead->class_loader()), dead->loader_name(),
+                    klass_count);
+    }
     dead->unload();
     data = data->next();
     // Remove from loader list.

@@ -1,0 +1,12 @@
+# 类卸载诊断测试（classunload-diag）的构建产物忽略规则。
+#
+# 这些目录/文件由 run.sh 在每次运行时重建（javac 编译产物、
+# gcc 编译的 JNI 包装库、独立目录中的目标类字节码），
+# 属于本地构建产物，不应纳入版本控制：
+#   classes/          —— 测试主程序与 JNI 声明类的 .class
+#   loaded-classes/   —— HotClass.class（模拟 BundleClassLoader 加载源）
+#   *.so              —— libcld_test.so（JNI 包装动态库）
+
+classes/
+loaded-classes/
+*.so

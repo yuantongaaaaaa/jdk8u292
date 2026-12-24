@@ -2422,6 +2422,12 @@ class CommandLineFlags {
   develop(bool, TraceClassLoaderData, false,                                \
           "Trace class loader loader_data lifetime")                        \
                                                                             \
+  /* 类卸载全程监控钩子（OSGi 热部署诊断）：开启后，每次带类卸载的 GC 在 */ \
+  /* ClassLoaderDataGraph::do_unloading 中打印被判定死亡的 CLD 名单与 */       \
+  /* 存活 CLD 汇总。默认关闭，零开销；仅在排查热部署泄漏时开启。 */           \
+  diagnostic(bool, TraceClassLoaderUnloadingDiag, false,                    \
+          "Trace class loader unloading decisions (OSGi diagnosis)")        \
+                                                                            \
   product(uintx, InitialBootClassLoaderMetaspaceSize,                       \
           NOT_LP64(2200*K) LP64_ONLY(4*M),                                  \
           "Initial size of the boot class loader data metaspace")           \

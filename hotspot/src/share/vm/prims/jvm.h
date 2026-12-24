@@ -211,6 +211,71 @@ JVM_ForceClearSoftRefs(void);
 JNIEXPORT jboolean JNICALL
 JVM_ForceConcurrentGC(void);
 
+/*
+ * ===================== 类卸载诊断（OSGi 热部署场景） =====================
+ *
+ * 【为什么需要这三个接口】
+ * OSGi 等热部署场景中，“Bundle 卸载”（OSGi 层的逻辑卸载）与“ClassLoader
+ * 被 JVM 真正回收”（物理卸载）是两件事。OSGi 只能保证自己不再引用
+ * ClassLoader，却无法回答：
+ *   1) ClassLoader 是否真的已不可达（线程/JNI/静态字段等体系外引用
+ *      OSGi 看不到）；
+ *   2) 卸载失败时是哪一类引用卡住了它；
+ *   3) 从某个 GC Root 到该 ClassLoader 的完整引用链是什么。
+ * 这三件事只有站在 JVM 内部（GC Root 视角）才能回答，因此必须在
+ * HotSpot 中新增诊断接口，供 OSGi 框架/运维工具调用。
+ *
+ * 【为什么做成 JNI 导出函数而不是 jcmd 命令】
+ * 与本项目既有的 JVM_ForceCompaction 等接口保持一致：OSGi 框架运行在
+ * JVM 内部，可以直接通过 JNI 调用；jcmd 需要外部进程 + 目标对象地址
+ * 传递，无法直接拿到 ClassLoader 对象引用。
+ *
+ * 【返回值常量】
+ *   CLD_DIAG_UNREACHABLE =  0 : loader 已不可达（可回收/已回收），无泄漏
+ *   CLD_DIAG_ALIVE       =  1 : loader 仍可达，存在泄漏
+ *   CLD_DIAG_NOT_FOUND   = -1 : JVM 中找不到该 loader 对应的 CLD
+ *
+ * 【失败原因位图（功能二返回值）】
+ *   CLD_DIAG_REASON_ALIVE_INSTANCE = 1<<0 : 该 CLD 的类仍有存活实例
+ *   CLD_DIAG_REASON_OTHER_CLD      = 1<<1 : 被其他 ClassLoader 的类引用
+ *   CLD_DIAG_REASON_THREAD         = 1<<2 : 被线程栈/JNI局部引用/ThreadLocal 持有
+ *   CLD_DIAG_REASON_JNI_GLOBAL     = 1<<3 : 被 JNI NewGlobalRef 持有
+ *   CLD_DIAG_REASON_STATIC_FIELD   = 1<<4 : 被本 CLD 类自身的静态字段引用
+ *   CLD_DIAG_REASON_JVM_INTERNAL   = 1<<5 : 被 JVM 内部机制持有
+ */
+
+/*
+ * JVM_ClassLoaderSurvivalCheck: 功能一——存活检测。
+ * trigger_full_gc = JNI_TRUE 时：创建 loader 的弱全局引用、删除调用方
+ * 的局部引用后触发一次 STW Full GC（复用 GCCause::_jni_force_full_gc，
+ * 与 JVM_ForceCompaction 同一入口），GC 后检查弱引用是否被清空——
+ * 这就是 GC 自身的可达性判定，100% 准确，且不修改任何 GC 流程代码。
+ * trigger_full_gc = JNI_FALSE 时：零 GC 快照，直接读上一次“带类卸载
+ * 的 GC”留下的判定（ClassLoaderData::is_unloading），成本极低。
+ */
+JNIEXPORT jint JNICALL
+JVM_ClassLoaderSurvivalCheck(JNIEnv *env, jclass ignored, jobject loader,
+                             jboolean trigger_full_gc);
+
+/*
+ * JVM_ClassLoaderUnloadReasons: 功能二——卸载失败原因归类。
+ * 在 safepoint 内从各类 GC Root 出发做一次只读 BFS，命中目标集合后
+ * 汇总成原因位图（见上方位图定义）。返回 CLD_DIAG_NOT_FOUND 表示
+ * loader 已不在 JVM 中（已卸载）。
+ */
+JNIEXPORT jint JNICALL
+JVM_ClassLoaderUnloadReasons(JNIEnv *env, jclass ignored, jobject loader);
+
+/*
+ * JVM_ClassLoaderReferenceChain: 功能三——完整引用链分析。
+ * BFS 记录每个对象的“前驱 + 字段偏移”，命中目标后回溯到 GC Root，
+ * 返回精确到字段名/线程名的完整引用链文本（jstring）。
+ * max_depth 限制链深度（建议 16~64），防止极端对象图导致输出爆炸。
+ */
+JNIEXPORT jstring JNICALL
+JVM_ClassLoaderReferenceChain(JNIEnv *env, jclass ignored, jobject loader,
+                              jint max_depth);
+
 /* Returns the number of real-time milliseconds that have elapsed since the
  * least-recently-inspected heap object was last inspected by the garbage
  * collector.

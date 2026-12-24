@@ -43,6 +43,13 @@ SUNWprivate_1.1 {
                 JVM_Bind;
                 JVM_ClassDepth;
                 JVM_ClassLoaderDepth;
+                # 类卸载诊断（OSGi 热部署）：classfile/classLoaderDiagnose.cpp +
+                # prims/jvm.cpp。三个 JNI 接口供 OSGi 框架/运维工具在 Java
+                # 层直接调用；必须显式导出，否则 -fvisibility=hidden +
+                # 显式 mapfile 会隐藏这些符号，外部 dlsym 将失败。
+                JVM_ClassLoaderReferenceChain;
+                JVM_ClassLoaderSurvivalCheck;
+                JVM_ClassLoaderUnloadReasons;
                 JVM_Clone;
                 JVM_Close;
                 JVM_CX8Field;

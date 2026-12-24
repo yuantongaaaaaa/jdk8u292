@@ -102,6 +102,11 @@
 
 #include <errno.h>
 
+// 类卸载诊断三接口（JVM_ClassLoaderSurvivalCheck / UnloadReasons /
+// ReferenceChain）的实现依赖：诊断模式枚举、结果常量、
+// VM_ClassLoaderDiagnose（safepoint 内执行 BFS 的 VM_Operation）。
+#include "classfile/classLoaderDiagnose.hpp"
+
 #ifndef USDT2
 HS_DTRACE_PROBE_DECL1(hotspot, thread__sleep__begin, long long);
 HS_DTRACE_PROBE_DECL1(hotspot, thread__sleep__end, int);
@@ -549,6 +554,157 @@ JVM_ENTRY_NO_ENV(jboolean, JVM_ForceConcurrentGC(void))
   }
 #endif // INCLUDE_ALL_GCS
   return JNI_FALSE;
+JVM_END
+
+
+// ===================== 类卸载诊断三接口（OSGi 热部署） =====================
+//
+// 为什么放在这里而不是单独文件：与上方的 JVM_ForceCompaction 等一样，
+// 这三个接口是 JNI 导出层（薄封装），真正的诊断逻辑全部在
+// classfile/classLoaderDiagnose.cpp 中；这里只负责参数转换与 VM_Op 投递。
+//
+// 为什么功能一在 Java 线程侧直接触发 Full GC 而不是在 VM_Op 中：
+// 判定依赖“一次真实 GC 之后 weak ref 是否被清空”，而 VM_Op 内不允许
+// 嵌套投递 GC 操作；Universe::heap()->collect() 从 Java 线程调用会投递
+// 标准 VM_Operation（与 JVM_ForceCompaction 完全相同的安全路径）。
+//
+// 为什么必须先 DeleteLocalRef(loader)：调用方传入的 jobject 是局部引用
+// （强引用），若不删除，本次 Full GC 中 loader 必然被标记存活，判定
+// 恒为 ALIVE，功能失效。JNI 规范允许 native 方法删除传入参数的局部
+// 引用（该槽位被标记为 zombie，GC 扫描时跳过）。
+//
+// 为什么支持传入 java.lang.ref.Reference（WeakReference）而不只是
+// loader 对象本身：Java 调用栈帧中的局部变量也是 GC Root。若调用方
+// 直接传 loader（强引用），即使 native 内部删掉了自己的局部引用，
+// 调用方栈帧仍会钉住 loader，功能一永远判定 ALIVE。约定：调用方先
+// 释放自己的强引用、只保留 WeakReference，再把 WeakReference 传入；
+// native 从这里取出 referent 后，判定才与 GC 语义完全一致。功能二/三
+// 同理：WeakReference 传参避免“调用线程栈持参”误报 THREAD 类别。
+
+/* 解析诊断参数：允许传 loader 对象本身或其 WeakReference 包装 */
+static oop resolve_loader_arg(JNIEnv* env, jobject loader_or_ref) {
+  oop param = JNIHandles::resolve(loader_or_ref);
+  if (param != NULL && param->is_instance() &&
+      param->is_a(SystemDictionary::Reference_klass())) {
+    return java_lang_ref_Reference::referent(param);
+  }
+  return param;
+}
+
+/* 功能一：ClassLoader 存活检测（是否真的可回收） */
+JVM_ENTRY(jint, JVM_ClassLoaderSurvivalCheck(JNIEnv* env, jclass ignored, jobject loader, jboolean trigger_full_gc))
+  JVMWrapper("JVM_ClassLoaderSurvivalCheck");
+
+  if (trigger_full_gc) {
+    // 精确模式：以弱全局引用观察一次真实 Full GC 的判定。
+    // 为什么用 weak global ref 而不是直接观察 CLD：weak ref 的清空
+    // 由 GC 的弱引用处理阶段完成，与类卸载共用同一判定链路，
+    // 结果与“loader 是否会被回收”严格一致。
+    //
+    // 为什么必须用 HandleMark 作用域包裹：make_weak_global 的入参
+    // Handle 会在调用线程 handle area 中占槽，该槽是 GC 扫描的强根，
+    // 若不显式清理（JVM_ENTRY 的 HandleMark 要到函数结束才清），
+    // 下方 Full GC 会把 loader 标记存活，判定恒为 ALIVE。
+    // HandleMark 析构时释放作用域内创建的 handle 槽，loader 随即
+    // 只剩下弱引用，判定才与 GC 语义一致。
+    jweak weak = NULL;
+    {
+      HandleMark hm(THREAD);
+      oop loader_oop2 = resolve_loader_arg(env, loader);
+      if (loader_oop2 == NULL) {
+        return CLD_DIAG_NOT_FOUND;
+      }
+      Handle h(THREAD, loader_oop2);
+      weak = JNIHandles::make_weak_global(h);
+      // 删除调用方的强局部引用（否则上面的 GC 无法回收 loader）。
+      // 若参数是 WeakReference 包装，删除的只是包装对象的引用，
+      // referent 字段本就弱可达，不影响判定。
+      // 为什么用 JNIHandles::destroy_local 而不是 env->DeleteLocalRef：
+      // JVM_ENTRY 内线程已处于 _thread_in_vm 状态，而 JNI 层的
+      // DeleteLocalRef 会执行 native->VM 状态转换，触发
+      // "coming from wrong thread state" 断言；destroy_local 直接操作
+      // handle block（置 zombie），无状态转换，语义等价。
+      JNIHandles::destroy_local(loader);
+    } // HandleMark 析构：h 槽释放，loader 只余弱引用
+    // 复用 JVM_ForceCompaction 的专用 cause：走 STW Full GC 路径，
+    // 带类卸载（Serial/Parallel/G1），不经过并发周期路由。
+    Universe::heap()->collect(GCCause::_jni_force_full_gc);
+    oop alive = JNIHandles::resolve(weak);
+    JNIHandles::destroy_weak_global(weak);
+    return (alive == NULL) ? CLD_DIAG_UNREACHABLE : CLD_DIAG_ALIVE;
+  }
+
+  // 快照模式：零 GC 成本，读上一次带类卸载的 GC 留下的判定位。
+  // loader 用 jweak 传入 VM_Op：既保证排队期间跨 GC 安全（弱引用
+  // 会被 GC 更新/清空），又不会在 BFS 中把诊断参数误当泄漏源
+  // （详见 VM_ClassLoaderDiagnose 注释）。
+  jweak weak = NULL;
+  {
+    HandleMark hm(THREAD);
+    oop l = resolve_loader_arg(env, loader);
+    if (l == NULL) {
+      return CLD_DIAG_NOT_FOUND;
+    }
+    Handle h(THREAD, l);
+    weak = JNIHandles::make_weak_global(h);
+  }
+  VM_ClassLoaderDiagnose op(ClassLoaderDiagnose::MODE_SURVIVAL_SNAPSHOT, weak, 0);
+  VMThread::execute(&op);
+  return op.status();
+JVM_END
+
+/* 功能二：卸载失败原因归类（返回原因位图） */
+JVM_ENTRY(jint, JVM_ClassLoaderUnloadReasons(JNIEnv* env, jclass ignored, jobject loader))
+  JVMWrapper("JVM_ClassLoaderUnloadReasons");
+  // 为什么 BFS 必须放在 VM_Op 中：遍历对象图需要 safepoint 保证对象图
+  // 稳定，且与 jmap -histo 等诊断共用 VM 线程执行机制。
+  jweak weak = NULL;
+  {
+    HandleMark hm(THREAD);
+    oop loader_oop = resolve_loader_arg(env, loader);
+    if (loader_oop == NULL) {
+      return CLD_DIAG_NOT_FOUND;
+    }
+    Handle h(THREAD, loader_oop);
+    weak = JNIHandles::make_weak_global(h);
+  }
+  VM_ClassLoaderDiagnose op(ClassLoaderDiagnose::MODE_REASONS, weak, 0);
+  VMThread::execute(&op);
+  if (op.status() == CLD_DIAG_NOT_FOUND) {
+    return CLD_DIAG_NOT_FOUND;
+  }
+  return op.reasons();
+JVM_END
+
+/* 功能三：完整引用链分析（返回引用链文本） */
+JVM_ENTRY(jstring, JVM_ClassLoaderReferenceChain(JNIEnv* env, jclass ignored, jobject loader, jint max_depth))
+  JVMWrapper("JVM_ClassLoaderReferenceChain");
+  if (max_depth <= 0) {
+    max_depth = 32; // 默认深度上限，防止极端对象图导致输出爆炸
+  }
+  jweak weak = NULL;
+  {
+    HandleMark hm(THREAD);
+    oop loader_oop = resolve_loader_arg(env, loader);
+    if (loader_oop == NULL) {
+      return NULL;
+    }
+    Handle h(THREAD, loader_oop);
+    weak = JNIHandles::make_weak_global(h);
+  }
+  VM_ClassLoaderDiagnose op(ClassLoaderDiagnose::MODE_CHAIN, weak, (int)max_depth);
+  VMThread::execute(&op);
+  if (op.chain() == NULL) {
+    return NULL;
+  }
+  // 引用链文本由 VM_Op 在 C 堆分配（跨越 safepoint 的 ResourceMark），
+  // 在此转换为 Java String 后由 VM_Op 析构释放。
+  Handle result = java_lang_String::create_from_str(op.chain(), THREAD);
+  if (HAS_PENDING_EXCEPTION) {
+    CLEAR_PENDING_EXCEPTION;
+    return NULL;
+  }
+  return (jstring) JNIHandles::make_local(env, result());
 JVM_END
 
 
