@@ -37,6 +37,7 @@ import javax.management.ObjectName;
 
 import com.sun.management.HotSpotDiagnosticMXBean;
 import com.sun.management.UnixOperatingSystemMXBean;
+import com.sun.management.CMSDiagnosticMXBean;
 
 import sun.management.ManagementFactoryHelper;
 import sun.management.Util;
@@ -269,6 +270,34 @@ enum PlatformComponent {
         new MXBeanFetcher<HotSpotDiagnosticMXBean>() {
             public List<HotSpotDiagnosticMXBean> getMXBeans() {
                 return Collections.singletonList(ManagementFactoryHelper.getDiagnosticMXBean());
+            }
+        }),
+
+    /**
+     * Customization of OpenJDK 8u292: CMS garbage collector diagnostic
+     * support.
+     *
+     * Why this platform component was added: so that ManagementFactory,
+     * when initializing the platform MBeanServer (see
+     * ManagementFactory.getPlatformMBeanServer()), auto-registers the
+     * CMSDiagnosticMXBean under the ObjectName
+     * "com.sun.management:type=CMSDiagnostic", which the nginx-side
+     * gateway (through a JMX exporter or similar HTTP bridge) polls to
+     * obtain the estimated time until CMS old generation exhaustion and
+     * sheds load accordingly.
+     *
+     * Why not register through the sun.management-domain HotspotInternal
+     * path: HotspotInternal is for internal MBeans, whereas this feature
+     * is an external contract with the gateway, so like HotSpotDiagnostic
+     * it belongs to the com.sun.management domain.
+     */
+    CMS_DIAGNOSTIC(
+        "com.sun.management.CMSDiagnosticMXBean",
+        "com.sun.management", "CMSDiagnostic", defaultKeyProperties(),
+        true, // singleton
+        new MXBeanFetcher<CMSDiagnosticMXBean>() {
+            public List<CMSDiagnosticMXBean> getMXBeans() {
+                return Collections.singletonList(ManagementFactoryHelper.getCMSDiagnosticMXBean());
             }
         });
 

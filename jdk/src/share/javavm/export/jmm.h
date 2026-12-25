@@ -47,10 +47,11 @@ enum {
   JMM_VERSION_1   = 0x20010000,
   JMM_VERSION_1_0 = 0x20010000,
   JMM_VERSION_1_1 = 0x20010100, // JDK 6
-  JMM_VERSION_1_2 = 0x20010200, // JDK 7
+  JMM_VERSION_1_2   = 0x20010200, // JDK 7
   JMM_VERSION_1_2_1 = 0x20010201, // JDK 7 GA
   JMM_VERSION_1_2_2 = 0x20010202,
-  JMM_VERSION     = 0x20010203
+  JMM_VERSION_1_3   = 0x20010300, // JDK 8 + CMS 诊断扩展
+  JMM_VERSION     = 0x20010300
 };
 
 typedef struct {
@@ -346,6 +347,26 @@ typedef struct jmmInterface_1_ {
   void         (JNICALL *SetDiagnosticFrameworkNotificationEnabled)
                                                  (JNIEnv *env,
                                                   jboolean enabled);
+
+  /* =====================================================================
+   * 以下为本项目（OpenJDK 8u292 定制版）新增的扩展接口，与
+   * hotspot/src/share/vm/services/jmm.h 中的定义必须保持严格一致
+   * （本文件是 JMM 私有接口在 JDK 侧的镜像副本，供 libmanagement.so
+   * 编译时使用）。
+   *
+   * 为什么新增 GetCMSTimeToExhaust：
+   *   把 CMS 老年代“预计耗尽时间”暴露给外部网关（如 nginx），用于
+   *   流量削峰限流，避免 promotion failed 导致秒级 Full GC 卡死。
+   *
+   * 为什么在表尾追加：
+   *   保持老字段偏移不变，向前兼容 JDK 历史版本约定。
+   *
+   * 语义约定：
+   *   - 返回老年代预计耗尽时间（秒，>= 0）；
+   *   - 统计未就绪或非 CMS 回收器时返回 -1.0；
+   *   - 网关侧约定：返回值 >= 0 且 < 30 秒时启动 10%~20% 限流。
+   * ===================================================================== */
+  jdouble      (JNICALL *GetCMSTimeToExhaust)  (JNIEnv *env);
 } JmmInterface;
 
 #ifdef __cplusplus

@@ -55,6 +55,26 @@
 #include "services/runtimeService.hpp"
 #include "services/threadService.hpp"
 #include "utilities/macros.hpp"
+// =====================================================================
+// 以下 include 为本项目（OpenJDK 8u292 定制版）新增，用于实现
+// jmm_GetCMSTimeToExhaust()：
+//
+// 为什么需要直接 include CMS 与分代堆的头文件：
+//   JMM 层（services/management.cpp）默认只依赖 services 层的抽象
+//   （MemoryPool / MemoryService），拿不到 CMS 内部统计量。而“老年代
+//   预计耗尽时间”这个指标只存在于 CMSCollector 的 CMSStats 中（
+//   time_until_cms_gen_full()），因此必须直接访问 CMS 收集器对象：
+//     GenCollectedHeap::old_gen()  ->  ConcurrentMarkSweepGeneration
+//     ConcurrentMarkSweepGeneration::collector() -> CMSCollector
+//     CMSCollector::stats() -> CMSStats
+//   memoryService.cpp 已采用同样的 include 方式访问 CMS 头文件。
+// =====================================================================
+#if INCLUDE_ALL_GCS
+#include "memory/genCollectedHeap.hpp"
+#include "memory/generation.hpp"
+#include "gc_implementation/concurrentMarkSweep/concurrentMarkSweepGeneration.hpp"
+#include "gc_implementation/concurrentMarkSweep/concurrentMarkSweepGeneration.inline.hpp"
+#endif // INCLUDE_ALL_GCS
 
 PRAGMA_FORMAT_MUTE_WARNINGS_FOR_GCC
 
@@ -862,6 +882,77 @@ JVM_ENTRY(jobject, jmm_GetMemoryUsage(JNIEnv* env, jboolean heap))
 
   Handle obj = MemoryService::create_MemoryUsage_obj(usage, CHECK_NULL);
   return JNIHandles::make_local(env, obj());
+JVM_END
+
+// =====================================================================
+// 本项目（OpenJDK 8u292 定制版）新增：获取 CMS 老年代预计耗尽时间。
+//
+// 为什么新增这个接口：
+//   线上服务在流量高峰时，CMS 老年代晋升速率会超过并发回收速率，
+//   最终 promotion failed 触发秒级 STW Full GC，服务假死。为了把
+//   “老年代还能撑多久”这个 HotSpot 内部预测值暴露给外部网关
+//   （nginx 等），让网关在耗尽前 30 秒就开始限流削峰，用少量拒绝
+//   换取服务不进入 Full GC 卡死。
+//
+// 为什么使用 time_until_cms_gen_full() 而不是 time_until_cms_start()：
+//   time_until_cms_start() 返回 work - deadline（CMS 内部触发判断量），
+//   非 0 时为负值、0 表示“应立即启动 CMS”，不是“耗尽剩余秒数”；
+//   而 time_until_cms_gen_full() 返回“老年代预计多久后耗尽”的正数秒，
+//   恰好是网关限流需要的语义（< 30s 即限流）。详见
+//   concurrentMarkSweepGeneration.cpp 中两个函数的实现注释。
+//
+// 为什么用 JVM_LEAF：
+//   本函数只读取 CMSStats 统计量与空闲链表统计值，不触碰任何 oop，
+//   不需要进入 VM / safepoint，与 jmm_GetLongAttribute 等叶子调用一致，
+//   保证网关高频轮询时开销极低。
+//
+// 为什么不做加锁保护：
+//   CMSStats 的各统计字段由 GC 线程在 safepoint 中更新；本函数可在
+//   任意 Java 线程（非 safepoint）调用，读到的值可能滞后或轻微撕裂，
+//   但该指标本身就是“指数平滑的预估量”，一个采样周期的误差完全可
+//   接受，且不会导致越界访问或崩溃（x86 上对齐的 64 位读写是原子的）。
+//   这与 HotSpot 原有 jmm_GetMemoryUsage 等接口的宽松读取模型一致。
+//
+// 返回值约定：
+//   >= 0.0 ：老年代预计耗尽时间（秒），越小越危险，< 30 建议网关限流；
+//   -1.0   ：统计未就绪（未完成至少一次 young GC + 一次 CMS 周期），
+//            或当前未启用 CMS 回收器，或 CMS 未初始化完成。
+// =====================================================================
+JVM_LEAF(jdouble, jmm_GetCMSTimeToExhaust(JNIEnv* env))
+#if INCLUDE_ALL_GCS
+  // 第一步：只有启用 CMS 且使用分代堆（GenCollectedHeap）时，
+  // 老年代才可能是 ConcurrentMarkSweepGeneration，其余情况直接
+  // 返回 -1.0（不可用），让网关侧把 -1 视为“无信号、不限流”。
+  if (UseConcMarkSweepGC &&
+      Universe::heap()->kind() == CollectedHeap::GenCollectedHeap) {
+    GenCollectedHeap* gch = GenCollectedHeap::heap();
+    // 注意：JDK8 的 GenCollectedHeap 没有 old_gen() 接口（那是 JDK9
+    // 才引入的），老年代只能通过 get_gen(n_gens() - 1) 取到最后一层。
+    Generation* old_gen = gch->get_gen(gch->n_gens() - 1);
+
+    // 第二步：二次确认老年代真的是 CMS 分代（防御性判断，避免
+    // 把其它实现 cast 成 CMS 导致未定义行为）。
+    if (old_gen->kind() == Generation::ConcurrentMarkSweep) {
+      ConcurrentMarkSweepGeneration* cms_gen =
+        (ConcurrentMarkSweepGeneration*) old_gen;
+      CMSCollector* collector = cms_gen->collector();
+
+      // 第三步：collector 为 NULL 说明 CMS 尚未完成初始化
+      // （极端启动早期），同样按不可用处理。
+      if (collector != NULL) {
+        CMSStats& stats = collector->stats();
+
+        // 第四步：CMSStats::valid() 要求至少完成过一次 young GC
+        // 和一次 CMS 周期，否则 promotion_rate 等指数平均量不存在，
+        // 预测值没有意义，返回 -1.0 表示“统计未就绪”。
+        if (stats.valid()) {
+          return stats.time_until_cms_gen_full();
+        }
+      }
+    }
+  }
+#endif // INCLUDE_ALL_GCS
+  return -1.0;
 JVM_END
 
 // Returns the boolean value of a given attribute.
@@ -2412,7 +2503,11 @@ const struct jmmInterface_1_ jmm_interface = {
   jmm_GetDiagnosticCommandInfo,
   jmm_GetDiagnosticCommandArgumentsInfo,
   jmm_ExecuteDiagnosticCommand,
-  jmm_SetDiagnosticFrameworkNotificationEnabled
+  jmm_SetDiagnosticFrameworkNotificationEnabled,
+  // 本项目（OpenJDK 8u292 定制版）新增：CMS 老年代预计耗尽时间，
+  // 用于网关限流联动。为什么追加在表尾，见 services/jmm.h 中
+  // JmmInterface 结构体新增字段处的注释。
+  jmm_GetCMSTimeToExhaust
 };
 #endif // INCLUDE_MANAGEMENT
 

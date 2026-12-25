@@ -47,10 +47,11 @@ enum {
   JMM_VERSION_1   = 0x20010000,
   JMM_VERSION_1_0 = 0x20010000,
   JMM_VERSION_1_1 = 0x20010100, // JDK 6
-  JMM_VERSION_1_2 = 0x20010200, // JDK 7
+  JMM_VERSION_1_2   = 0x20010200, // JDK 7
   JMM_VERSION_1_2_1 = 0x20010201, // JDK 7 GA
   JMM_VERSION_1_2_2 = 0x20010202,
-  JMM_VERSION     = 0x20010203
+  JMM_VERSION_1_3   = 0x20010300, // JDK 8 + CMS 诊断扩展
+  JMM_VERSION     = 0x20010300
 };
 
 typedef struct {
@@ -346,6 +347,33 @@ typedef struct jmmInterface_1_ {
   void         (JNICALL *SetDiagnosticFrameworkNotificationEnabled)
                                                  (JNIEnv *env,
                                                   jboolean enabled);
+
+  /* =====================================================================
+   * 以下为本项目（OpenJDK 8u292 定制版）新增的扩展接口。
+   *
+   * 为什么新增 GetCMSTimeToExhaust：
+   *   生产环境使用 CMS 回收器时，流量高峰会让老年代（CMS Old Gen）的
+   *   晋升速度超过并发回收速度，最终发生 promotion failed，退化为
+   *   秒级的 STW Full GC，服务出现长时间卡顿。为了把“老年代即将耗尽”
+   *   这个内部信号实时暴露给外部网关（如 nginx），让网关提前限流削峰，
+   *   在 JMM（JVM Monitoring & Management）私有接口表中追加本函数。
+   *
+   * 为什么在“表尾”追加而不是插入中间：
+   *   JmmInterface 是 JVM 与 JDK 侧 libmanagement.so 之间的版本化函数
+   *   指针表（见 jmmInterface_1_），JDK 历史惯例（如 8u 加入
+   *   SetDiagnosticFrameworkNotificationEnabled）就是在表尾追加字段并
+   *   bump JMM_VERSION，保证老字段偏移不变、向后兼容。
+   *
+   * 语义约定（与 nginx 网关的联动契约）：
+   *   - 返回值为“老年代预计耗尽时间”，单位：秒（正数，>= 0）。
+   *   - 该值基于 CMSStats::time_until_cms_gen_full() 计算：
+   *       预计耗尽时间 = 老年代剩余可用空间（扣除下一轮晋升预留量并
+   *       乘以安全系数）/ 老年代消耗速率（晋升速率 + 直接分配速率）。
+   *   - 统计尚未就绪（未完成至少一次 young GC 和一次 CMS 周期）时返回 -1.0。
+   *   - 非 CMS 回收器（G1 / Parallel / Serial）返回 -1.0。
+   *   网关侧约定：返回值 >= 0 且 < 30 秒时启动 10%~20% 限流削峰。
+   * ===================================================================== */
+  jdouble      (JNICALL *GetCMSTimeToExhaust)  (JNIEnv *env);
 } JmmInterface;
 
 #ifdef __cplusplus

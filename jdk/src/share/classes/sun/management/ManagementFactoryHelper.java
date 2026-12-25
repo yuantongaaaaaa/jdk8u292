@@ -47,6 +47,7 @@ import java.util.HashMap;
 import java.util.List;
 import com.sun.management.DiagnosticCommandMBean;
 import com.sun.management.HotSpotDiagnosticMXBean;
+import com.sun.management.CMSDiagnosticMXBean;
 
 import static java.lang.management.ManagementFactory.*;
 
@@ -267,6 +268,31 @@ public class ManagementFactoryHelper {
     private static HotspotCompilation hsCompileMBean = null;
     private static HotspotMemory hsMemoryMBean = null;
     private static DiagnosticCommandImpl hsDiagCommandMBean = null;
+
+    /*
+     * Customization of OpenJDK 8u292: singleton CMS diagnostic MXBean.
+     * Why this class holds it: this class is the factory of all platform
+     * MXBeans (lazily created singletons). The PlatformComponent enum
+     * pulls instances through the getters of this class and registers
+     * them into the platform MBeanServer inside getPlatformMBeanServer(),
+     * which is how the nginx-side gateway can poll the attribute by its
+     * ObjectName.
+     */
+    private static CMSDiagnosticImpl cmsDiagMBean = null;
+
+    /*
+     * Customization of OpenJDK 8u292: returns the CMS diagnostic MXBean
+     * singleton. Why lazy creation: consistent with the other platform
+     * MXBeans such as HotSpotDiagnostic, avoiding a native binding
+     * attempt during early class initialization (before libmanagement
+     * is loaded).
+     */
+    public static synchronized CMSDiagnosticMXBean getCMSDiagnosticMXBean() {
+        if (cmsDiagMBean == null) {
+            cmsDiagMBean = new CMSDiagnosticImpl();
+        }
+        return cmsDiagMBean;
+    }
 
     public static synchronized HotSpotDiagnosticMXBean getDiagnosticMXBean() {
         if (hsDiagMBean == null) {

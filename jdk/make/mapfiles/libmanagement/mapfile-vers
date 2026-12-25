@@ -41,6 +41,11 @@ SUNWprivate_1.1 {
 	    Java_sun_management_OperatingSystemImpl_getHostConfiguredCpuCount0;
 	    Java_sun_management_OperatingSystemImpl_initialize;
 	    Java_sun_management_ClassLoadingImpl_setVerboseClass;
+	    /* 本项目（OpenJDK 8u292 定制版）新增：CMS 老年代预计耗尽时间
+	     * 的 JNI 绑定符号。为什么必须在这里显式导出：libmanagement.so
+	     * 使用本 mapfile 控制符号可见性，未列出的 Java_sun_management_*
+	     * 符号不会导出，Java 层 native 绑定将报 UnsatisfiedLinkError。 */
+	    Java_sun_management_CMSDiagnosticImpl_getCMSTimeToExhaust0;
             Java_sun_management_DiagnosticCommandImpl_executeDiagnosticCommand;
             Java_sun_management_DiagnosticCommandImpl_getDiagnosticCommands;
             Java_sun_management_DiagnosticCommandImpl_getDiagnosticCommandInfo;
