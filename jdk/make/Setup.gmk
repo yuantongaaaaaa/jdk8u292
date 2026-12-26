@@ -46,11 +46,19 @@ $(eval $(call SetupJavaCompiler,GENERATE_OLDBYTECODE, \
 
 # The generate new bytecode javac setup uses the new compiler to compile for the
 # new jdk. This new bytecode might only be possible to run using the new jvm.
+# 【为什么改】原构建强制 -encoding ascii：任何含非 ASCII 字节（如中文
+# 注释）的 Java 源码都会导致 javac 报 "unmappable character for encoding
+# ASCII" 编译失败。本次改造按规范在 java.nio.Bits 等 JDK 源码中添加了
+# 详细的中文 Why 注释，因此将编码放宽为 UTF-8。UTF-8 是 ASCII 的超集，
+# 原生纯 ASCII 源码在两种编码下解码结果完全一致，不影响任何既有代码
+# 的编译行为与产物。
+# 注意：注释必须放在 $(eval $(call ...)) 结构之外，否则 make 的 # 注释
+# 会吞掉行尾续行符 \，破坏 call 参数结构。
 $(eval $(call SetupJavaCompiler,GENERATE_JDKBYTECODE, \
     JVM := $(JAVA), \
     JAVAC := $(NEW_JAVAC), \
     FLAGS := -bootclasspath $(JDK_OUTPUTDIR)/classes -source 8 -target 8 \
-        -encoding ascii -XDignore.symbol.file=true $(JAVAC_WARNINGS) \
+        -encoding utf-8 -XDignore.symbol.file=true $(JAVAC_WARNINGS) \
         $(GENERATE_JDKBYTECODE_EXTRA_FLAGS), \
     SERVER_DIR := $(SJAVAC_SERVER_DIR), \
     SERVER_JVM := $(SJAVAC_SERVER_JAVA)))
