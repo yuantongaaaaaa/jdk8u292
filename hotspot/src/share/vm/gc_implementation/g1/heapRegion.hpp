@@ -52,6 +52,9 @@ class HeapRegionRemSetIterator;
 class HeapRegion;
 class HeapRegionSetBase;
 class nmethod;
+// 多租户内存硬隔离：前向声明即可，HeapRegion 只存裸指针，
+// 避免把 gc_interface 头文件拖进 G1 的每个编译单元。
+class TenantAllocationContext;
 
 #define HR_FORMAT "%u:(%s)[" PTR_FORMAT "," PTR_FORMAT "," PTR_FORMAT "]"
 #define HR_FORMAT_PARAMS(_hr_) \
@@ -219,6 +222,13 @@ class HeapRegion: public G1OffsetTableContigSpace {
   uint  _hrm_index;
 
   AllocationContext_t _allocation_context;
+
+  // 多租户内存硬隔离：本 region 当前归属的租户（NULL = 默认租户/无主）。
+  // 为什么 G1 必须给 region 打租户标签：G1 以 region 为最小分配与回收
+  // 单元，“1 个 region 对应 1 个租户”是租户配额记账（分配时 +1、释放
+  // 时 -1）的唯一依据；没有这个字段，region 释放时（free_region）就
+  // 不知道该把占用计数还给哪个租户。前向声明即可，字段只存裸指针。
+  TenantAllocationContext* _tenant_context;
 
   HeapRegionType _type;
 
@@ -519,6 +529,14 @@ class HeapRegion: public G1OffsetTableContigSpace {
   AllocationContext_t  allocation_context() const {
     return _allocation_context;
   }
+
+  // 多租户内存硬隔离：region 租户标签访问器。
+  // 写侧：MutatorAllocRegion::allocate_new_region（mutator 分配）、
+  //       humongous_obj_allocate_initialize_regions（大对象）与
+  //       VM_TenantDeleteTenant::doit（删除租户时摘标签，safepoint 内）。
+  // 读侧：free_region / free_humongous_region（回收时归还计数）。
+  void set_tenant_context(TenantAllocationContext* ctx) { _tenant_context = ctx; }
+  TenantAllocationContext* tenant_context() const { return _tenant_context; }
 
   // Methods used by the HeapRegionSetBase class and subclasses.
 

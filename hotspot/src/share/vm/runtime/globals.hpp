@@ -2428,6 +2428,13 @@ class CommandLineFlags {
   diagnostic(bool, TraceClassLoaderUnloadingDiag, false,                    \
           "Trace class loader unloading decisions (OSGi diagnosis)")        \
                                                                             \
+  /* 多租户内存硬隔离诊断开关：开启后打印租户增删、线程绑定切换、 */             \
+  /* region 打标签/摘标签等关键事件，便于验证硬隔离记账的正确性。 */           \
+  /* 为什么用 develop 级 flag：仅 slowdebug 构建可见，线上 product 构建 */       \
+  /* 不暴露，不影响生产环境。 */                                               \
+  develop(bool, TraceTenantIsolation, false,                                \
+          "Trace multi-tenant heap isolation decisions")                    \
+                                                                            \
   product(uintx, InitialBootClassLoaderMetaspaceSize,                       \
           NOT_LP64(2200*K) LP64_ONLY(4*M),                                  \
           "Initial size of the boot class loader data metaspace")           \

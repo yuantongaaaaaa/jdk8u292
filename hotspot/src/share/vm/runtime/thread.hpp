@@ -70,6 +70,7 @@ class ciEnv;
 class CompileThread;
 class CompileLog;
 class CompileTask;
+class TenantAllocationContext;
 class CompileQueue;
 class CompilerCounters;
 class vframeArray;
@@ -260,6 +261,13 @@ class Thread: public ThreadShadow {
   jlong _allocated_bytes;                       // Cumulative number of bytes allocated on
                                                 // the Java heap
 
+  // 多租户内存硬隔离：本线程当前绑定的租户分配上下文。
+  // 为什么放在 Thread 基类而不是 JavaThread：TLAB 也挂在 Thread 基类上，
+  // 租户切换时必须同步退役 TLAB（见 Thread::set_allocation_context），
+  // 两者放在同一层保证退役与上下文切换原子地成对发生；
+  // NULL 表示“默认租户”（不受任何配额限制）。
+  TenantAllocationContext* _allocation_context;
+
   // Thread-local buffer used by MetadataOnStackMark.
   MetadataOnStackBuffer* _metadata_on_stack_buffer;
 
@@ -438,6 +446,15 @@ class Thread: public ThreadShadow {
       tlab().initialize();
     }
   }
+
+  // 多租户内存硬隔离：租户上下文访问器。
+  // 为什么切换上下文必须退役 TLAB：一个 TLAB 内不允许混放两个租户的
+  // 对象——若线程带着半满的 TLAB 直接切换上下文，旧租户的对象会落在
+  // 新租户的记账单元（G1 region / CMS 账目）中，破坏隔离的准确性。
+  // 所以 set_allocation_context 里先退役旧 TLAB（把已用空间记账给旧
+  // 租户），再挂接新上下文，下一次分配自动在新上下文下重新填充 TLAB。
+  TenantAllocationContext* allocation_context() const { return _allocation_context; }
+  void set_allocation_context(TenantAllocationContext* allocation_context);
 
   jlong allocated_bytes()               { return _allocated_bytes; }
   void set_allocated_bytes(jlong value) { _allocated_bytes = value; }

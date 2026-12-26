@@ -32,6 +32,7 @@
 #include "gc_implementation/g1/heapRegionRemSet.hpp"
 #include "gc_implementation/g1/heapRegionManager.inline.hpp"
 #include "gc_implementation/shared/liveRange.hpp"
+#include "gc_interface/tenantAllocationContext.hpp"
 #include "memory/genOopClosures.inline.hpp"
 #include "memory/iterator.hpp"
 #include "memory/space.inline.hpp"
@@ -300,6 +301,11 @@ HeapRegion::HeapRegion(uint hrm_index,
     G1OffsetTableContigSpace(sharedOffsetArray, mr),
     _hrm_index(hrm_index),
     _allocation_context(AllocationContext::system()),
+    // 多租户内存硬隔离：新 region 默认无主（默认租户）。
+    // 为什么必须显式置 NULL：HeapRegion 对象由 HeapRegionManager 批量
+    // 从 C 堆分配，不保证内存归零；若不初始化，free_region 会拿着随机
+    // 指针去递减租户计数，直接崩溃。
+    _tenant_context(NULL),
     _humongous_start_region(NULL),
     _in_collection_set(false),
     _next_in_special_set(NULL), _orig_end(NULL),

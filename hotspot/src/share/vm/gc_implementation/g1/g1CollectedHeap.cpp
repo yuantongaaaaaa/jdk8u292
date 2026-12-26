@@ -56,6 +56,7 @@
 #include "gc_implementation/shared/gcHeapSummary.hpp"
 #include "gc_implementation/shared/gcTimer.hpp"
 #include "gc_implementation/shared/gcTrace.hpp"
+#include "gc_interface/tenantAllocationContext.hpp"
 #include "gc_implementation/shared/gcTraceTime.hpp"
 #include "gc_implementation/shared/isGCActiveMark.hpp"
 #include "memory/allocation.hpp"
@@ -733,6 +734,19 @@ G1CollectedHeap::humongous_obj_allocate_initialize_regions(uint first,
   _allocator->increase_used(first_hr->used());
   _humongous_set.add(first_hr);
 
+  // 多租户内存硬隔离（为什么修改这里）：大对象不经过 MutatorAllocRegion，
+  // 必须在此单独完成“打标签 + 记账”。为什么每个 region 都要打标签：
+  // 回收时 free_humongous_region 会逐个 region 调 free_region，只有每个
+  // region 都带标签，占用计数才能被完整、精确地归还给租户。
+  TenantAllocationContext* tenant = Thread::current()->allocation_context();
+  if (tenant != NULL) {
+    for (uint i = first; i < last; ++i) {
+      HeapRegion* tenant_hr = region_at(i);
+      tenant_hr->set_tenant_context(tenant);
+      tenant->incr_occupied_region_count();
+    }
+  }
+
   return new_obj;
 }
 
@@ -746,6 +760,16 @@ HeapWord* G1CollectedHeap::humongous_obj_allocate(size_t word_size, AllocationCo
 
   uint first = G1_NO_HRM_INDEX;
   uint obj_regions = (uint)(align_size_up_(word_size, HeapRegion::GrainWords) / HeapRegion::GrainWords);
+
+  // 多租户内存硬隔离（为什么修改这里）：大对象配额检查。大对象直接
+  // 跨 region 分配，不经过 MutatorAllocRegion::allocate_new_region 的
+  // 检查，所以必须在此单独校验——检查的是“整段 region 数”，而非对象
+  // 字节数。超配额返回 NULL（上层转成该租户线程的 OOM），保证一个
+  // 租户无法通过大对象绕过配额挤占其他租户。
+  TenantAllocationContext* tenant = Thread::current()->allocation_context();
+  if (tenant != NULL && !tenant->can_allocate_regions(obj_regions)) {
+    return NULL;
+  }
 
   if (obj_regions == 1) {
     // Only one region to allocate, try to use a fast path by directly allocating
@@ -837,6 +861,23 @@ G1CollectedHeap::mem_allocate(size_t word_size,
                               bool*  gc_overhead_limit_was_exceeded) {
   assert_heap_not_locked_and_not_at_safepoint();
 
+  // 多租户内存硬隔离（为什么必须在这个循环外面先做配额短路）：
+  //   1) 循环内每次失败都会调度 VM_G1CollectForAllocation，其 doit 在
+  //      safepoint 内由 VM 线程执行 attempt_allocation_at_safepoint，
+  //      而 VM 线程没有租户上下文，配额检查会被绕过——必须赶在调度
+  //      任何 GC 之前，在“发起分配的租户线程”上完成判定；
+  //   2) 配额问题无法靠 GC 解决，直接失败转 OOM 才是正确语义，
+  //      也避免无谓的 GC 停顿。
+  // 为什么按“整段 region 数”而不是字节检查：与记账粒度保持一致。
+  TenantAllocationContext* tenant = Thread::current()->allocation_context();
+  uint tenant_obj_regions = isHumongous(word_size)
+      ? (uint)(align_size_up_(word_size, HeapRegion::GrainWords) / HeapRegion::GrainWords)
+      : 1;
+  if (tenant != NULL && !tenant->can_allocate_regions(tenant_obj_regions)) {
+    *gc_overhead_limit_was_exceeded = false;
+    return NULL;
+  }
+
   // Loop until the allocation is satisfied, or unsatisfied after GC.
   for (uint try_count = 1, gclocker_retry_count = 0; /* we'll return */; try_count += 1) {
     uint gc_count_before;
@@ -849,6 +890,15 @@ G1CollectedHeap::mem_allocate(size_t word_size,
     }
     if (result != NULL) {
       return result;
+    }
+
+    // 多租户内存硬隔离：分配失败后再次确认配额。若失败原因是配额
+    // 不足（例如并发分配消耗了配额、GC 归还的 region 不足），不要
+    // 再调度 GC——GC 后的 safepoint 重试会由 VM 线程执行并绕过租户
+    // 检查，直接失败转 OOM 才能保证配额不可绕过。
+    if (tenant != NULL && !tenant->can_allocate_regions(tenant_obj_regions)) {
+      *gc_overhead_limit_was_exceeded = false;
+      return NULL;
     }
 
     // Create the garbage collection operation...
@@ -901,6 +951,21 @@ HeapWord* G1CollectedHeap::attempt_allocation_slow(size_t word_size,
 
   // We should only get here after the first-level allocation attempt
   // (attempt_allocation()) failed to allocate.
+
+  // 多租户内存硬隔离（为什么必须在这里短路）：租户配额不足时，再多的
+  // GC 也拿不到配额，直接返回 NULL 转 OOM 才是正确语义。更重要的是：
+  // 下方的 GC 重试循环会在 safepoint 内由 VM 线程重新执行分配
+  // （attempt_allocation_at_safepoint），而 VM 线程没有租户上下文，
+  // 只放在 MutatorAllocRegion::allocate_new_region 里的配额检查会被
+  // 绕过——在“发起 GC 的分配线程”上预先短路，配额才不可绕过。
+  // 为什么返回前要回填 gc_count_before：调用方 mem_allocate 的循环会
+  // 用该值构造 VM_G1CollectForAllocation；若不回填，未初始化值会让
+  // skip_operation 判定出错（要么跳过 GC，要么读到脏值）。
+  TenantAllocationContext* tenant = Thread::current()->allocation_context();
+  if (tenant != NULL && !tenant->can_allocate_regions(1)) {
+    *gc_count_before_ret = total_collections();
+    return NULL;
+  }
 
   // We will loop until a) we manage to successfully perform the
   // allocation or b) we successfully schedule a collection which
@@ -1029,6 +1094,23 @@ HeapWord* G1CollectedHeap::attempt_allocation_humongous(size_t word_size,
   // the check before we do the actual allocation. The reason for doing it
   // before the allocation is that we avoid having to keep track of the newly
   // allocated memory while we do a GC.
+
+  // 多租户内存硬隔离（为什么必须在这里短路）：与 attempt_allocation_slow
+  // 同理——大对象分配失败后同样会进入“GC -> VM 线程 safepoint 重试”的
+  // 循环，而 VM 线程没有租户上下文，会绕过 humongous_obj_allocate 里的
+  // 配额检查。在分配线程上按“整段 region 数”预先短路，配额不足直接
+  // 返回 NULL 转 OOM，既不浪费一次 GC，也封死了绕过路径。
+  // 返回前同样回填 gc_count_before，避免调用方 mem_allocate 读到未
+  // 初始化的 GC 计数。
+  TenantAllocationContext* tenant = Thread::current()->allocation_context();
+  if (tenant != NULL) {
+    uint obj_regions = (uint)(align_size_up_(word_size, HeapRegion::GrainWords) / HeapRegion::GrainWords);
+    if (!tenant->can_allocate_regions(obj_regions)) {
+      *gc_count_before_ret = total_collections();
+      return NULL;
+    }
+  }
+
   if (g1_policy()->need_to_start_conc_mark("concurrent humongous allocation",
                                            word_size)) {
     collect(GCCause::_g1_humongous_allocation);
@@ -5935,6 +6017,18 @@ void G1CollectedHeap::free_region(HeapRegion* hr,
   assert(!hr->is_empty(), "the region should not be empty");
   assert(_hrm.is_available(hr->hrm_index()), "region should be committed");
   assert(free_list != NULL, "pre-condition");
+
+  // 多租户内存硬隔离（为什么修改这里）：region 回收时把占用计数归还
+  // 给其归属租户，并把标签摘除，让 region 重回默认租户池。
+  // 为什么这是 G1 记账闭环的另一半：分配侧（allocate_new_region /
+  // humongous）只负责“+1”，如果没有这里的“-1”，租户占用数只增不减，
+  // 配额很快就会被自己的历史分配锁死。free_humongous_region 会逐个
+  // region 调本函数，因此大对象的全部占用也会被完整归还。
+  TenantAllocationContext* tenant = hr->tenant_context();
+  if (tenant != NULL) {
+    tenant->decr_occupied_region_count();
+    hr->set_tenant_context(NULL);
+  }
 
   if (G1VerifyBitmaps) {
     MemRegion mr(hr->bottom(), hr->end());

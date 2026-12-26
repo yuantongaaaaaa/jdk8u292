@@ -30,6 +30,7 @@
 #include "runtime/perfData.hpp"
 
 class GlobalTLABStats;
+class TenantAllocationContext;
 
 // ThreadLocalAllocBuffer: a descriptor for thread-local storage used by
 // the threads for allocation.
@@ -46,6 +47,13 @@ private:
   size_t    _desired_size;                       // desired size   (including alignment_reserve)
   size_t    _refill_waste_limit;                 // hold onto tlab if free() is larger than this
   size_t    _allocated_before_last_gc;           // total bytes allocated up until the last gc
+
+  // 多租户内存硬隔离：本 TLAB 属于哪个租户。
+  // 为什么 TLAB 要自己记住归属：TLAB 退役（make_parsable(true)）不一定
+  // 发生在“线程切换上下文”的同一时刻（例如 GC 前的 accumulate_statistics
+  // 也会退役），退役时必须按 TLAB 自己的归属指针记账，而不能读线程的
+  // 当前上下文——后者可能已经被切换成新租户了。NULL 表示默认租户。
+  TenantAllocationContext* _allocation_context;
 
   static size_t   _max_size;                     // maximum size of any TLAB
   static unsigned _target_refills;               // expected number of refills between GCs
@@ -102,6 +110,10 @@ private:
 
 public:
   ThreadLocalAllocBuffer() : _allocation_fraction(TLABAllocationWeight), _allocated_before_last_gc(0) {
+    // 多租户内存硬隔离：新 TLAB 默认属于默认租户（NULL），
+    // 首次填充前由 Thread::set_allocation_context 或保持默认。
+    // 必须显式置 NULL：TLAB 内嵌在 Thread 对象中，内存不保证归零。
+    _allocation_context = NULL;
     // do nothing.  tlabs must be inited by initialize() calls
   }
 
@@ -147,6 +159,10 @@ public:
 
   // Make an in-use tlab parsable, optionally also retiring it.
   void make_parsable(bool retire);
+
+  // 多租户内存硬隔离：TLAB 归属指针访问器（由 Thread::set_allocation_context
+  // 在切换租户时同步设置，保证 TLAB 归属与线程归属一致）。
+  void set_allocation_context(TenantAllocationContext* ctx) { _allocation_context = ctx; }
 
   // Retire in-use tlab before allocation of a new tlab
   void clear_before_allocation();

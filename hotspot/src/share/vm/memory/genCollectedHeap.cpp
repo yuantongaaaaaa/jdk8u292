@@ -33,6 +33,7 @@
 #include "gc_implementation/shared/gcTraceTime.hpp"
 #include "gc_implementation/shared/vmGCOperations.hpp"
 #include "gc_interface/collectedHeap.inline.hpp"
+#include "gc_interface/tenantAllocationContext.hpp"
 #include "memory/filemap.hpp"
 #include "memory/gcLocker.inline.hpp"
 #include "memory/genCollectedHeap.hpp"
@@ -342,9 +343,33 @@ HeapWord* GenCollectedHeap::attempt_allocation(size_t size,
 
 HeapWord* GenCollectedHeap::mem_allocate(size_t size,
                                          bool* gc_overhead_limit_was_exceeded) {
-  return collector_policy()->mem_allocate_work(size,
+  // 多租户内存硬隔离（为什么修改这里）：mem_allocate 是“非 TLAB 直接
+  // 分配”的唯一入口，覆盖参考文档中的 3 个 CMS 分配入口——eden 直接
+  // 分配（TLAB 剩余不足）、老年代直接分配、大对象分配（humongous 也
+  // 走这里）。CMS 没有 G1 的 region 粗粒度检查，只能在此做细粒度字节
+  // 配额检查：超配额直接返回 NULL，上层按标准 OOM 路径处理。
+  // 为什么检查后要重新读一次线程上下文：mem_allocate_work 内部可能
+  // 触发 GC（安全点），租户可能在该安全点被删除并把线程上下文摘成
+  // NULL；若沿用旧指针记账就是悬垂指针。重新读取即可拿到删除后
+  // 的正确值。
+  TenantAllocationContext* ctx = Thread::current()->allocation_context();
+  if (ctx != NULL && !ctx->can_allocate_bytes((jlong)size * HeapWordSize)) {
+    return NULL;
+  }
+
+  HeapWord* result = collector_policy()->mem_allocate_work(size,
                                                false /* is_tlab */,
                                                gc_overhead_limit_was_exceeded);
+
+  // 多租户内存硬隔离：分配成功后记账。
+  // 为什么不再按“是否年轻代”分账：单计数器 + 仅 Full GC 冲销的保守
+  // 方案中，所有分配（无论落在 eden 还是老年代）都计入同一个账目，
+  // 账目是存活内存的上界，配额绝不会被 Young GC 重置绕过。
+  ctx = Thread::current()->allocation_context();
+  if (result != NULL && ctx != NULL) {
+    ctx->record_allocated_bytes((jlong)size * HeapWordSize);
+  }
+  return result;
 }
 
 // 为什么修改此处：VM_GenCollectFull::doit() 调用 do_full_collection() 时
@@ -591,6 +616,27 @@ void GenCollectedHeap::do_collection(bool  full,
     MemoryService::track_memory_usage();
 
     gc_epilogue(complete);
+
+    // 多租户内存硬隔离（为什么修改这里）：GC 结束后冲销租户账目。
+    // CMS/ParNew 没有 region 可打标签，无法知道每个租户有多少对象
+    // 死亡，只能做“整代回收”级别的近似冲销（参考文档的“方案 B：
+    // GC 后重算”的工程近似版）：
+    //   - Young GC（complete == false）：不冲销。为什么：ParNew 把
+    //     存活对象复制到 survivor/老年代时不经过租户记账入口，若把
+    //     eden 账目清零，租户可以用“TLAB 分配 + 频繁 Young GC”让
+    //     账目永远归零，配额形同虚设；
+    //   - Full GC（complete == true）：整堆回收，全部账目清零，占用
+    //     从 0 重新累积——账目是存活内存的保守上界（宁可提早触顶
+    //     OOM，也绝不允许配额被 GC 重置绕过）。
+    // G1 模式下这些冲销是 no-op：G1 的记账锚定在 region 生命周期上
+    // （free_region 精确归还），无需 GC 级冲销。
+    // 为什么这里不用加锁：do_collection 在 safepoint 内由 VM 线程执行，
+    // 所有 Java 线程已停止，注册表不会被并发修改。
+    if (complete) {
+      TenantAllocationContexts::gc_full_end();
+    } else {
+      TenantAllocationContexts::gc_young_end(); // 当前实现为 no-op，见 tenantAllocationContext.cpp
+    }
 
     if (must_restore_marks_for_biased_locking) {
       BiasedLocking::restore_marks();
@@ -1084,6 +1130,16 @@ size_t GenCollectedHeap::unsafe_max_tlab_alloc(Thread* thr) const {
 
 HeapWord* GenCollectedHeap::allocate_new_tlab(size_t size) {
   bool gc_overhead_limit_was_exceeded;
+  // 多租户内存硬隔离（为什么修改这里）：TLAB 补充（refill）的配额检查，
+  // 即参考文档中的“新生代 TLAB 分配”入口。TLAB 的实际使用量在退役时
+  // 才记账（见 ThreadLocalAllocBuffer::make_parsable），这里只做“预留
+  // 检查”：若已分配 + 本次申请的 TLAB 大小超过配额，拒绝填充。
+  // 为什么预留检查偏保守是正确的：宁可让租户早一点拿到 OOM，也不能
+  // 让一个 TLAB 的体量突破配额边界；保守预留是硬隔离的代价。
+  TenantAllocationContext* ctx = Thread::current()->allocation_context();
+  if (ctx != NULL && !ctx->can_allocate_bytes((jlong)size * HeapWordSize)) {
+    return NULL;
+  }
   return collector_policy()->mem_allocate_work(size /* size */,
                                                true /* is_tlab */,
                                                &gc_overhead_limit_was_exceeded);

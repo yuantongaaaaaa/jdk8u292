@@ -212,6 +212,50 @@ JNIEXPORT jboolean JNICALL
 JVM_ForceConcurrentGC(void);
 
 /*
+ * ===================== 多租户内存硬隔离（multi-tenant heap isolation） =====================
+ *
+ * 【为什么需要这些接口】
+ * 多租户场景下（一个 Tomcat 进程部署多个应用），租户框架（如阿里
+ * MultiTenant/Tenant 框架）需要在“应用启动”时向 JVM 注册一个带内存
+ * 配额的租户、在“应用卸载”时删除租户、在“请求进入”时把执行线程绑定
+ * 到对应租户。这些能力位于 JVM 内部（GC 分配路径），只能通过 JNI 导出
+ * 函数暴露给 Java 层。与既有 JVM_ForceCompaction 等接口风格一致：
+ * 由调用方（租户框架/测试程序模拟的 Tomcat）通过 JNI 或 dlsym 调用。
+ *
+ * 接口语义：
+ *   JVM_AddTenant(heap_size_limit)        创建租户，返回租户 ID（失败 -1）
+ *   JVM_DeleteTenant(id)                  删除租户（safepoint 内解绑线程、
+ *                                         摘除 region 标签），返回成功与否
+ *   JVM_SetTenantHeapLimit(id, limit)     运行时调整租户内存配额
+ *   JVM_GetTenantOccupiedMemory(id)       查询租户当前占用（字节），不存在 -1
+ *   JVM_SetThreadTenantContext(id)        把当前线程绑定到租户（id<=0 解绑），
+ *                                         等价于 Tomcat 请求链路里绑定租户
+ *   JVM_GetThreadTenantContext()          查询当前线程租户 ID（0=默认租户）
+ *
+ * 【为什么绑定是“线程级”的】
+ * 内存分配（TLAB/直接分配）都发生在执行线程上，把租户上下文挂在
+ * Thread 上，分配路径就可以零间接地拿到当前租户做配额检查；这也是
+ * 参考实现文档中 StandardContext.invoke 绑定租户的 JVM 侧对应物。
+ */
+JNIEXPORT jint JNICALL
+JVM_AddTenant(JNIEnv* env, jclass ignored, jlong heap_size_limit);
+
+JNIEXPORT jboolean JNICALL
+JVM_DeleteTenant(JNIEnv* env, jclass ignored, jint id);
+
+JNIEXPORT jboolean JNICALL
+JVM_SetTenantHeapLimit(JNIEnv* env, jclass ignored, jint id, jlong heap_size_limit);
+
+JNIEXPORT jlong JNICALL
+JVM_GetTenantOccupiedMemory(JNIEnv* env, jclass ignored, jint id);
+
+JNIEXPORT jboolean JNICALL
+JVM_SetThreadTenantContext(JNIEnv* env, jclass ignored, jint id);
+
+JNIEXPORT jint JNICALL
+JVM_GetThreadTenantContext(JNIEnv* env, jclass ignored);
+
+/*
  * ===================== 类卸载诊断（OSGi 热部署场景） =====================
  *
  * 【为什么需要这三个接口】

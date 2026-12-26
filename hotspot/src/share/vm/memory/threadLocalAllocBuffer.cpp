@@ -23,6 +23,7 @@
  */
 
 #include "precompiled.hpp"
+#include "gc_interface/tenantAllocationContext.hpp"
 #include "memory/genCollectedHeap.hpp"
 #include "memory/resourceArea.hpp"
 #include "memory/threadLocalAllocBuffer.inline.hpp"
@@ -111,12 +112,26 @@ void ThreadLocalAllocBuffer::accumulate_statistics() {
 // an illusion of a contiguous Eden and optionally retires the tlab.
 // Waste accounting should be done in caller as appropriate; see,
 // for example, clear_before_allocation().
+//
+// 多租户内存硬隔离（为什么修改这里）：TLAB 退役是 CMS 字节记账模式的
+// 关键记账点。TLAB 中的对象是 bump-pointer 分配的，分配过程中不做任何
+// 记账（保证零开销），真正的“已使用字节”只能在退役时一次性拿到——
+// 也就是这里。必须赶在指针被重置之前把 used_bytes 记账给 TLAB 的归属
+// 租户，否则这些字节就永远从账目上消失了（配额形同虚设）。
+// G1 模式下 TenantAllocationContext::record_allocated_bytes 内部是
+// no-op（region 粒度已在分配时记账），所以这里对 G1 无额外开销。
 void ThreadLocalAllocBuffer::make_parsable(bool retire) {
   if (end() != NULL) {
     invariants();
 
     if (retire) {
       myThread()->incr_allocated_bytes(used_bytes());
+      // 多租户内存硬隔离：把本 TLAB 已使用的字节记账给其归属租户。
+      // 为什么必须在重置指针之前读 used_bytes()：重置后 start/top 均为
+      // NULL，used_bytes() 不再可用。
+      if (_allocation_context != NULL) {
+        _allocation_context->record_allocated_bytes((jlong)used_bytes());
+      }
     }
 
     CollectedHeap::fill_with_object(top(), hard_end(), retire);

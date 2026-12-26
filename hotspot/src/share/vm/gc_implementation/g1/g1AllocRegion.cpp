@@ -25,7 +25,9 @@
 #include "precompiled.hpp"
 #include "gc_implementation/g1/g1AllocRegion.inline.hpp"
 #include "gc_implementation/g1/g1CollectedHeap.inline.hpp"
+#include "gc_interface/tenantAllocationContext.hpp"
 #include "runtime/orderAccess.inline.hpp"
+#include "runtime/thread.hpp"
 
 G1CollectedHeap* G1AllocRegion::_g1h = NULL;
 HeapRegion* G1AllocRegion::_dummy_region = NULL;
@@ -243,7 +245,30 @@ G1AllocRegion::G1AllocRegion(const char* name,
 
 HeapRegion* MutatorAllocRegion::allocate_new_region(size_t word_size,
                                                     bool force) {
-  return _g1h->new_mutator_alloc_region(word_size, force);
+  // 多租户内存硬隔离（为什么修改这里）：这是 G1 普通对象分配（含 TLAB
+  // 填充）申请“新 region”的唯一入口。对象在已分配 region 内部是零开销
+  // 的 bump-pointer 分配，只有 region 耗尽才会走到这里，因此把配额检查
+  // 放在这个粗粒度入口是“零正常路径开销”的唯一选择。
+  //
+  // 配额检查：绑定租户的线程每申请一个新 region，都要校验
+  // “已占用 region 数 + 1 <= 配额折算的 region 上限”。超配额返回 NULL，
+  // 上层（G1AllocRegion::new_alloc_region_and_allocate）会把 NULL 转成
+  // 分配失败，最终表现为该租户线程收到 OOM，而不是挤占其他租户。
+  TenantAllocationContext* ctx = Thread::current()->allocation_context();
+  if (ctx != NULL && !ctx->can_allocate_regions(1)) {
+    return NULL;
+  }
+
+  HeapRegion* hr = _g1h->new_mutator_alloc_region(word_size, force);
+  if (hr != NULL && ctx != NULL) {
+    // 分配成功：把 region 打上当前线程租户的标签并记账。
+    // 为什么先记账后打标签的顺序无所谓（同一线程内无并发），但必须
+    // 成对出现：打标签不记账会低估占用，记账不打标签会在释放时找不到
+    // 归还对象（free_region 依赖标签判断归属）。
+    hr->set_tenant_context(ctx);
+    ctx->incr_occupied_region_count();
+  }
+  return hr;
 }
 
 void MutatorAllocRegion::retire_region(HeapRegion* alloc_region,

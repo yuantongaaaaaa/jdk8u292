@@ -41,6 +41,11 @@ SUNWprivate_1.1 {
                 JVM_Available;
                 JVM_BeforeHalt;
                 JVM_Bind;
+                # 多租户内存硬隔离（jvm.cpp + gc_interface/tenantAllocationContext）。
+                # 六个 JNI 接口供租户框架（模拟 Tomcat 的测试程序）通过
+                # dlsym 直接调用；必须显式导出，否则 -fvisibility=hidden +
+                # 显式 mapfile 会隐藏这些符号。
+                JVM_AddTenant;
                 JVM_ClassDepth;
                 JVM_ClassLoaderDepth;
                 # 类卸载诊断（OSGi 热部署）：classfile/classLoaderDiagnose.cpp +
@@ -80,6 +85,7 @@ SUNWprivate_1.1 {
                 JVM_DefineClass;
                 JVM_DefineClassWithSource;
                 JVM_DefineClassWithSourceCond;
+                JVM_DeleteTenant;
                 JVM_DesiredAssertionStatus;
                 JVM_DisableCompiler;
                 JVM_DoPrivileged;
@@ -184,8 +190,10 @@ SUNWprivate_1.1 {
                 JVM_GetSystemPackage;
                 JVM_GetSystemPackages;
                 JVM_GetTemporaryDirectory;
+                JVM_GetTenantOccupiedMemory;
                 JVM_GetThreadStateNames;
                 JVM_GetThreadStateValues;
+                JVM_GetThreadTenantContext;
                 JVM_GetVersionInfo;
                 JVM_Halt;
                 JVM_HoldsLock;
@@ -249,7 +257,9 @@ SUNWprivate_1.1 {
                 JVM_SetNativeThreadName;
                 JVM_SetPrimitiveArrayElement;
                 JVM_SetSockOpt;
+                JVM_SetTenantHeapLimit;
                 JVM_SetThreadPriority;
+                JVM_SetThreadTenantContext;
                 JVM_Sleep;
                 JVM_Socket;
                 JVM_SocketAvailable;

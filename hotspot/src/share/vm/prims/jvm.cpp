@@ -93,6 +93,8 @@
 
 #if INCLUDE_ALL_GCS
 #include "gc_implementation/g1/g1SATBCardTableModRefBS.hpp"
+// 多租户内存硬隔离：租户上下文注册表与租户删除 VM_Operation。
+#include "gc_interface/tenantAllocationContext.hpp"
 // 为下方的 JVM_ForceCompaction 引入：它需要 CMSCollector::
 // request_compaction() 来置位一次性压缩标志。用 INCLUDE_ALL_GCS 守护，
 // 因为 CMS 源码不会编译进 client（CORE）构建，使用此头文件的代码
@@ -554,6 +556,92 @@ JVM_ENTRY_NO_ENV(jboolean, JVM_ForceConcurrentGC(void))
   }
 #endif // INCLUDE_ALL_GCS
   return JNI_FALSE;
+JVM_END
+
+
+// ===================== 多租户内存硬隔离六接口 =====================
+//
+// 【整体设计为什么是“注册表 + 线程绑定 + 分配路径检查”三层】
+//   1) 租户注册表（TenantAllocationContexts）：增删改查 + 配额/占用；
+//   2) 线程绑定（JVM_SetThreadTenantContext -> Thread::set_allocation_context）：
+//      Tomcat 请求链路在进入应用时绑定租户，分配路径零间接取上下文；
+//   3) 分配路径检查（G1：region 粒度；CMS：字节粒度）：超配额即拒分配，
+//      把“硬隔离”落实到内存上。
+//
+// 【为什么做成 JNI 导出函数而不是新增 Java API】
+//   与本项目既有的 JVM_ForceCompaction / JVM_ClassLoaderSurvivalCheck 等
+//   接口保持一致：租户框架（模拟 Tomcat 的测试程序）通过 JNI/dlsym
+//   直接调用，不侵入 JDK 类库，也不影响现有功能。
+
+// 创建租户。
+// 为什么参数直接是字节配额而不是“百分比”：租户配额是应用部署规格
+// 的一部分（如“该应用最多 256MB”），字节数对调用方无歧义；百分比
+// 会随堆动态伸缩，反而难以预测。
+JVM_ENTRY(jint, JVM_AddTenant(JNIEnv* env, jclass ignored, jlong heap_size_limit))
+  JVMWrapper("JVM_AddTenant");
+  return (jint)TenantAllocationContexts::add((jlong)heap_size_limit);
+JVM_END
+
+// 删除租户。
+// 为什么必须走 VM_Operation（safepoint）：线程与 HeapRegion 都持有
+// 租户上下文的裸指针，必须在一个所有 Java 线程都停止的窗口内完成
+// “线程解绑 + TLAB 退役 + region 摘标签 + 注册表摘除”，否则任何一条
+// 并发使用路径都会踩到悬垂指针。详见 tenantAllocationContext.cpp
+// 中 VM_TenantDeleteTenant 的注释。
+JVM_ENTRY(jboolean, JVM_DeleteTenant(JNIEnv* env, jclass ignored, jint id))
+  JVMWrapper("JVM_DeleteTenant");
+  // 先确认租户存在，避免为不存在的租户白白停顿一次 safepoint。
+  // 为什么这里的“存在性检查”与 VM_Operation 内部的“重复检查”不冲突：
+  // 检查->执行之间租户不可能被并发删除两次以上（删除同样走 safepoint
+  // 串行执行），VM_Operation 内的检查把“已被并发删除”的场景收敛成
+  // 幂等空操作。
+  if (TenantAllocationContexts::lookup((int)id) == NULL) {
+    return JNI_FALSE;
+  }
+  return TenantAllocationContexts::delete_tenant_in_vm((int)id) ? JNI_TRUE : JNI_FALSE;
+JVM_END
+
+// 运行时调整租户配额。
+// 为什么允许动态调配额：应用缩容/扩容（如大促扩容）需要在不停机
+// 的前提下放宽/收紧内存配额；注册表内字段赋值即生效，下一轮分配
+// 检查立刻使用新值。
+JVM_ENTRY(jboolean, JVM_SetTenantHeapLimit(JNIEnv* env, jclass ignored, jint id, jlong heap_size_limit))
+  JVMWrapper("JVM_SetTenantHeapLimit");
+  return TenantAllocationContexts::set_limit((int)id, (jlong)heap_size_limit) ? JNI_TRUE : JNI_FALSE;
+JVM_END
+
+// 查询租户当前占用（字节）。
+// 为什么 G1 与 CMS 的返回值含义不同但都是“字节”：G1 返回
+// occupied_region_count * GrainBytes（region 粒度、精确上界）；CMS 返回
+// 已分配字节账目（GC 后按代冲销，见 genCollectedHeap.cpp 注释）。
+// 对调用方（监控/告警）统一暴露字节数是合理的。
+JVM_ENTRY(jlong, JVM_GetTenantOccupiedMemory(JNIEnv* env, jclass ignored, jint id))
+  JVMWrapper("JVM_GetTenantOccupiedMemory");
+  return TenantAllocationContexts::occupied_memory((int)id);
+JVM_END
+
+// 把当前线程绑定到租户（id <= 0 表示解绑回默认租户）。
+// 为什么这是 Tomcat 请求链路的 JVM 侧入口：参考实现文档中
+// StandardContext.invoke 绑定租户，落到 JVM 里就是当前线程的
+// 上下文切换（伴随 TLAB 退役，保证 TLAB 不跨租户）。
+JVM_ENTRY(jboolean, JVM_SetThreadTenantContext(JNIEnv* env, jclass ignored, jint id))
+  JVMWrapper("JVM_SetThreadTenantContext");
+  TenantAllocationContext* ctx = NULL;
+  if ((int)id > 0) {
+    ctx = TenantAllocationContexts::lookup((int)id);
+    if (ctx == NULL) {
+      return JNI_FALSE; // 目标租户不存在，拒绝绑定
+    }
+  }
+  Thread::current()->set_allocation_context(ctx);
+  return JNI_TRUE;
+JVM_END
+
+// 查询当前线程绑定的租户 ID（0 = 默认租户/未绑定）。
+JVM_ENTRY(jint, JVM_GetThreadTenantContext(JNIEnv* env, jclass ignored))
+  JVMWrapper("JVM_GetThreadTenantContext");
+  TenantAllocationContext* ctx = Thread::current()->allocation_context();
+  return (ctx == NULL) ? 0 : (jint)ctx->id();
 JVM_END
 
 

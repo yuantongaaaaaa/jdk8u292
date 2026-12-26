@@ -29,6 +29,7 @@
 #include "classfile/vmSymbols.hpp"
 #include "code/scopeDesc.hpp"
 #include "compiler/compileBroker.hpp"
+#include "gc_interface/tenantAllocationContext.hpp"
 #include "interpreter/interpreter.hpp"
 #include "interpreter/linkResolver.hpp"
 #include "interpreter/oopMapCache.hpp"
@@ -248,6 +249,11 @@ Thread::Thread() {
   NOT_PRODUCT(_skip_gcalot = false;)
   _jvmti_env_iteration_count = 0;
   set_allocated_bytes(0);
+  // 多租户内存硬隔离：新线程默认属于“默认租户”（NULL = 不受配额限制），
+  // 只有 Java 层（Tomcat 请求链路）显式调用 JVM_SetThreadTenantContext
+  // 后才会绑定到具体租户。这里必须显式初始化：Thread 对象由 C 堆分配，
+  // 不保证内存归零，若遗漏初始化会造成随机的假绑定。
+  _allocation_context = NULL;
   _vm_operation_started_count = 0;
   _vm_operation_completed_count = 0;
   _current_pending_monitor = NULL;
@@ -337,6 +343,40 @@ void Thread::record_stack_base_and_size() {
   address stack_low_addr = stack_base() - stack_size();
   MemTracker::record_thread_stack(stack_low_addr, stack_size());
 #endif // INCLUDE_NMT
+}
+
+
+// ---------------------------------------------------------------------------
+// 多租户内存硬隔离：线程租户上下文切换（Thread::set_allocation_context）
+// ---------------------------------------------------------------------------
+// 为什么这个函数是 TLAB 隔离的核心：参考实现文档中提出的
+// “swap_content 把父 TLAB 内存拷贝到新租户”是错误的——TLAB 是线程私有
+// 的 bump-pointer 缓冲区，物理拷贝既存在数据竞争又会导致双重记账。
+// 正确的零拷贝语义是：
+//   1) 先退役旧 TLAB：把剩余空间填充成可解析对象，并把“已使用字节”
+//      记账给旧租户上下文（G1 模式下记账是 no-op，因为 region 粒度
+//      已经在分配时记账）；
+//   2) 把 TLAB 与线程的归属指针切换到新上下文；
+//   3) 下一次对象分配发现 TLAB 为空，自动在新上下文下重新填充。
+// 这样保证“一个 TLAB 永远只属于一个租户”，即硬隔离。
+// 为什么函数必须幂等且允许 NULL：租户删除（VM_TenantDeleteTenant）会
+// 把所有绑定线程切换回 NULL（默认租户）；Tomcat 请求结束也会解绑。
+void Thread::set_allocation_context(TenantAllocationContext* allocation_context) {
+  if (_allocation_context == allocation_context) {
+    return; // 重复绑定同一租户：无切换、无退役，直接返回
+  }
+  // 先退役旧 TLAB：记账给旧租户（_tlab 自己记住归属，见
+  // ThreadLocalAllocBuffer::make_parsable 的修改）。
+  _tlab.make_parsable(true);
+  // 再切换 TLAB 与线程的归属指针。
+  _tlab.set_allocation_context(allocation_context);
+  _allocation_context = allocation_context;
+
+  if (TraceTenantIsolation) {
+    tty->print_cr("[TenantIsolation] thread " INTPTR_FORMAT " switched to tenant %d",
+                  p2i(this),
+                  allocation_context == NULL ? 0 : allocation_context->id());
+  }
 }
 
 
@@ -1728,6 +1768,18 @@ static void ensure_join(JavaThread* thread) {
 // cleanup_failed_attach_current_thread as well.
 void JavaThread::exit(bool destroy_vm, ExitType exit_type) {
   assert(this == JavaThread::current(),  "thread consistency check");
+
+  // 多租户内存硬隔离：线程退出前必须解绑租户上下文并退役 TLAB。
+  // 为什么不能省略：线程的租户上下文指针被租户删除 VM_Operation 在
+  // safepoint 内统一摘除，但线程自然退出时不会走那条路径——若退出时
+  // 仍持有上下文指针，该线程对象的后续回收/复用阶段会留下一个指向
+  // 已摘除租户的悬垂指针（租户对象内存保留，但语义已失效），更重要的
+  // 是 TLAB 中已使用但未记账的字节会永久丢失记账机会（CMS 字节记账
+  // 模式），造成租户占用低估。set_allocation_context(NULL) 内部会先
+  // 退役 TLAB（完成记账）再解绑，一步到位。
+  if (allocation_context() != NULL) {
+    set_allocation_context(NULL);
+  }
 
   HandleMark hm(this);
   Handle uncaught_exception(this, this->pending_exception());
